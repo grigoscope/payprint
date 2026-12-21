@@ -93,6 +93,9 @@ func (c *Client) NativeTokenID() (string, error) {
 // Fund creates and funds a testnet account via friendbot. An account that
 // already exists is not an error.
 func (c *Client) Fund(ctx context.Context, address string) error {
+	if _, err := c.rpc.LoadAccount(ctx, address); err == nil {
+		return nil // already exists
+	}
 	u := c.friendbot + "?addr=" + url.QueryEscape(address)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -107,7 +110,7 @@ func (c *Client) Fund(ctx context.Context, address string) error {
 	if resp.StatusCode == http.StatusOK {
 		return nil
 	}
-	if strings.Contains(string(body), "createAccountAlreadyExist") {
+	if strings.Contains(string(body), "createAccountAlreadyExist") || strings.Contains(string(body), "already funded") {
 		return nil
 	}
 	return fmt.Errorf("friendbot: status %d: %s", resp.StatusCode, truncate(string(body), 300))
@@ -475,4 +478,28 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "..."
+}
+
+// CodeInstalled reports whether contract code with this hash is live on the
+// network (testnet is reset periodically, so a cached hash can go stale).
+func (c *Client) CodeInstalled(ctx context.Context, hash [32]byte) (bool, error) {
+	key := xdr.LedgerKey{Type: xdr.LedgerEntryTypeContractCode, ContractCode: &xdr.LedgerKeyContractCode{Hash: xdr.Hash(hash)}}
+	b64, err := xdr.MarshalBase64(key)
+	if err != nil {
+		return false, err
+	}
+	resp, err := c.rpc.GetLedgerEntries(ctx, protocol.GetLedgerEntriesRequest{Keys: []string{b64}})
+	if err != nil {
+		return false, fmt.Errorf("getLedgerEntries: %w", err)
+	}
+	return len(resp.Entries) > 0, nil
+}
+
+// LedgerRange returns the oldest and latest ledger the RPC has data for.
+func (c *Client) LedgerRange(ctx context.Context) (oldest, latest uint32, err error) {
+	h, err := c.rpc.GetHealth(ctx)
+	if err != nil {
+		return 0, 0, fmt.Errorf("getHealth: %w", err)
+	}
+	return h.OldestLedger, h.LatestLedger, nil
 }

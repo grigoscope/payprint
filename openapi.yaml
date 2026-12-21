@@ -155,6 +155,25 @@ paths:
             text/event-stream:
               schema: { $ref: "#/components/schemas/Event" }
         "404": { $ref: "#/components/responses/Error" }
+  /demo/jobs/{id}/payer-close-start:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      summary: "DEMO ONLY (testnet): the server, acting as the payer, calls close_start on the channel"
+      description: |
+        Exists to show the operator-side protection: the close_start watcher sees the event and closes
+        the channel with the latest commitment before the refund waiting period ends.
+        Disabled with PAYPRINT_DEMO_ENDPOINTS=false. A real payer calls close_start from their own wallet.
+      responses:
+        "200":
+          description: close_start submitted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tx: { type: string }
+        "404": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
 components:
   parameters:
     id:
