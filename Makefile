@@ -1,4 +1,4 @@
-.PHONY: build test integration demo riskcheck lint run docker clean
+.PHONY: build test integration demo riskcheck lint run docker clean demo-docker
 
 build:
 	go build -o bin/payprint ./cmd/payprint
@@ -31,3 +31,6 @@ docker:
 
 clean:
 	rm -rf bin data
+
+demo-docker:
+	docker compose run --rm --entrypoint demo payprint
