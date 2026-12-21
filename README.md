@@ -1,3 +1,274 @@
 # PayPrint
 
-Pay-per-layer remote 3D printing on Stellar payment channels. Work in progress for Stellar Hacks: Full Orbit.
+**Remote 3D printing, paid layer by layer over a Stellar payment channel.**
+The customer deposits the job price into a one-way payment channel and signs a
+tiny off-chain payment before every layer. They can stop the print at any moment
+(a defect, a camera shows spaghetti): the printer operator keeps what was signed,
+and the rest of the deposit goes back to the customer in the same closing
+transaction. A 30-layer job takes **two on-chain transactions** (open, close), not
+thirty.
+
+Built for **Stellar Hacks: Full Orbit**. Runs on **Stellar testnet only**.
+
+![PayPrint 3D view: printed layers of the vase are solid, unpaid layers are a wireframe ghost](docs/img/vase-3d.png)
+
+## Who it is for and why
+
+Remote and on-demand printing (print farms, makerspaces, marketplaces that route
+jobs to independent printer owners) has a trust problem in both directions:
+
+* **Customers prepay** for prints that can fail halfway. Disputes and refunds are
+  manual.
+* **Operators who print first** risk not getting paid for machine time and material.
+
+PayPrint makes the payment follow the work at the finest useful granularity, one
+layer:
+
+* The customer's risk is **at most one layer**: nothing prints without a valid
+  signature for that layer, and they can stop at any time.
+* The operator's risk is **zero for printed layers**: every printed layer is covered
+  by a signed cumulative commitment backed by the on-chain deposit, which the
+  operator can close on at any time, even if the customer disappears.
+* Fees stay flat: per-layer payments are off-chain signatures, only open and close
+  hit the ledger.
+
+The same pattern fits other metered physical work, such as CNC or laser-cutting
+time or charging: pay per unit of verified progress, and stop at any unit.
+
+## How to run
+
+Requirements: Docker with Compose v2, and internet access to Stellar testnet
+(`soroban-testnet.stellar.org`, `friendbot.stellar.org`).
+
+```bash
+docker compose up
+```
+
+Then open **http://localhost:8080**, pick a model and press **Start**. If port 8080
+is taken, use `PAYPRINT_PORT=8090 docker compose up`.
+
+**One-command demo without a browser** (full scenario on testnet, prints the
+transaction hashes and checks the on-chain result):
+
+```bash
+docker compose run --rm --entrypoint demo payprint
+```
+
+(same as `make demo-docker`), or with Go 1.27+ installed: `make demo`. The demo takes about a minute. It runs
+two scenarios:
+
+1. The customer pays 4 layers, then presses **Stop (defect)**. The channel is
+   closed: the operator receives 4 layers' worth, the customer gets the rest back.
+2. The customer pays 2 layers, then the **payer calls `close_start`** on-chain (an
+   attempt to reclaim the deposit unilaterally). The operator's watcher sees the
+   event and closes the channel with the latest signature before the waiting
+   period ends.
+
+Both end with a check on-chain that the contract's `withdrawn` equals what was
+signed and its `balance` is 0.
+
+Other commands:
+
+| Command | What it does |
+|---|---|
+| `make test` | Unit and HTTP tests with the race detector (no network) |
+| `make integration` | Full cycle on testnet, restart recovery, interrupted deploy (~2 min) |
+| `make riskcheck` | Stage-0 check: deploy, sign in Go, compare with the contract's `prepare_commitment`, close |
+| `make run` | Server without Docker (`go build` + `./bin/payprint`) |
+| `make lint` | gofmt, go vet (CI also runs staticcheck) |
+
+> **Testnet only.** For the demo the **server creates and funds a throwaway payer
+> account with friendbot** and deploys the channel from it, so you need no wallet.
+> That is acceptable only because testnet XLM is free; with real money the payer
+> deploys the channel from their own wallet (see [Limitations](#limitations-and-what-is-mocked)).
+> The code refuses any network passphrase other than testnet.
+
+## What happens on-chain
+
+```mermaid
+sequenceDiagram
+    participant B as Browser (customer)
+    participant S as PayPrint server (operator)
+    participant C as one-way-channel contract (testnet)
+    B->>S: POST /jobs {model}  → layers + prices
+    B->>B: generate ed25519 commitment key (stays in browser)
+    B->>S: POST /jobs/{id}/channel {public key}
+    S->>C: deploy channel, deposit = full price (demo payer account)
+    loop every layer
+        B->>B: sign commitment(cumulative price through layer N)
+        B->>S: POST /jobs/{id}/pay {amount, signature}
+        S->>S: verify exactly like the contract, then print layer N
+    end
+    B->>S: POST /jobs/{id}/stop  (or all layers done / payment timeout)
+    S->>C: close(latest amount, latest signature)
+    C-->>S: operator receives the signed amount
+    C-->>B: remaining deposit refunded to the payer
+```
+
+The commitment is the exact byte string the contract verifies
+(`Commitment::to_xdr` in the contract source):
+`ScVal::Map{amount: I128, channel: Address, domain: Symbol("chancmmt"), network: sha256(passphrase)}`.
+It is implemented twice, in Go (`internal/chain/commitment.go`) and in the browser
+(`web/static/commitment.js`). Both are pinned to the same golden vector that was
+produced by the deployed contract's own `prepare_commitment` on testnet. The browser
+builds the bytes itself and only signs the cumulative amounts from the price quote
+it received when ordering, so a malicious server cannot get it to sign more.
+
+### Testnet evidence
+
+Contract: [`stellar-experimental/one-way-channel`](https://github.com/stellar-experimental/one-way-channel)
+at commit [`25dea1b`](https://github.com/stellar-experimental/one-way-channel/commit/25dea1b303495a7a4184af7605bbb7671ff08da6),
+crate `contracts/channel`, unmodified. The wasm is committed as `contracts/channel.wasm`, together with its
+[provenance and a rebuild script](contracts/SOURCE.md).
+
+| | |
+|---|---|
+| Channel wasm hash | `63aecf7c81b5d2eba31bb080322cf60e378a0dbbd89656df3e2007522526fc92` |
+| Wasm upload tx | [`326d0d61…23ba`](https://stellar.expert/explorer/testnet/tx/326d0d61062db6b7d141bc0c7387e43448ec035b2bbb3f34909103fd62b123ba) |
+| Token | native XLM via SAC [`CDLZFC3S…GCYSC`](https://stellar.expert/explorer/testnet/contract/CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC) |
+
+Run of `make demo` against `docker compose up` on 2026-12-21 (UTC), full log in
+[`docs/demo-docker.log`](docs/demo-docker.log):
+
+| Scenario | Channel | Transactions | Result |
+|---|---|---|---|
+| Stop after 4 of 20 layers | [`CBLCZ3JY…HO5N`](https://stellar.expert/explorer/testnet/contract/CBLCZ3JYRDP7UT4NJKMXLXLWENDT4FGIWGYMBUWDDIRCNM2Q276DHO5N) | open [`9c48fb75…db0a`](https://stellar.expert/explorer/testnet/tx/9c48fb758a27c5b0968dabd0f7b07b762a59e81e5c8d956d8f81bdd3a17edb0a), close [`e931330c…ecf`](https://stellar.expert/explorer/testnet/tx/e931330cb977a4964bcb515f91093b3aee4c704d2bed5263595ba74f61aa0ecf) | operator 0.72 XLM, payer refund 2.88 XLM |
+| Payer `close_start` after 2 layers | [`CCIJSP2K…OYDV`](https://stellar.expert/explorer/testnet/contract/CCIJSP2KBA5RQBSGIAJEZ7OLQKLSDCCVQQZ3BJYHM3DWDX37DPZFOYDV) | open [`2951316c…7df6`](https://stellar.expert/explorer/testnet/tx/2951316c6b8f022b7a916019c85864d04e631c5859c3773f6eb1a532f8177df6), close_start [`c6158854…39e1`](https://stellar.expert/explorer/testnet/tx/c6158854e04fdf791cbfaf43079133d91a95405b9d247e980823255b8b4339e1), close [`94286ca1…74fb9`](https://stellar.expert/explorer/testnet/tx/94286ca17dc8637f917b45ac60f940b80121e7422006b3d22002715acc274fb9) | watcher closed before the waiting period: operator 0.36 XLM, payer refund 3.24 XLM |
+
+Stellar testnet is reset from time to time. After a reset these links stop
+resolving, but `make demo` produces fresh ones, and the server re-uploads the wasm
+automatically if it is missing.
+
+## Rules the server enforces
+
+* **No valid signature for a layer, no printing.** The printer is driven only
+  for layers covered by the latest accepted commitment.
+* **No payment for `PAYPRINT_PAUSE_AFTER` (15 s): pause. For
+  `PAYPRINT_STOP_AFTER` (60 s): stop and close** with the last signature.
+* A payment is rejected (HTTP 409/422, state unchanged) if the amount is **lower
+  than or equal to** the last one, **above the deposit**, not exactly the next
+  layer's cumulative price, or the signature is by **another key**, for **another
+  channel** or network, or for another amount.
+* **Idempotent:** re-sending the last accepted payment returns `replay: true`;
+  `stop` and `channel` can be repeated; `POST /jobs` honours `Idempotency-Key`.
+* **Restart-safe:** jobs, the last signature and the event log live in SQLite.
+  After a restart printing continues, pending closes are retried, and a job that
+  was mid-deploy adopts the channel if the deploy landed.
+* **`close_start` watch:** the contract lets the payer start a unilateral close.
+  After `refund_waiting_period` ledgers (120, about 10 min) they can take the whole
+  balance, including what they already signed over. The server polls `getEvents`
+  for every open channel. A `close` event whose effective ledger lies in the future
+  is the payer's `close_start`, and it triggers an immediate close with the latest
+  commitment. The close is retried with backoff until it lands.
+* Amounts are integers in stroops everywhere (Go `int64`, JSON integers, JS `BigInt`
+  for encoding). No floats.
+
+## Architecture
+
+One Go binary: REST + SSE API, static UI, SQLite, testnet client. No other services.
+
+```
+cmd/payprint        server
+cmd/demo            browser-less demo client (in-process server or -server URL)
+cmd/riskcheck       stage-0 feasibility check of the contract from Go
+internal/job        domain: models, integer pricing, states, payment rules (pure)
+internal/service    job runner: print loop, pause/stop timers, close with retry, recovery
+internal/store      SQLite (modernc.org/sqlite, no cgo): job snapshots, event log, idempotency keys
+internal/api        HTTP handlers, SSE with Last-Event-ID replay      → openapi.yaml
+internal/chain      Soroban client on go-stellar-sdk: deploy, invoke, simulate, events, commitments
+internal/testnet    service.Channels on testnet + close_start watcher
+internal/printer    Printer interface; Simulator is the only implementation
+internal/app        wiring shared by server, demo and integration test
+web/static          index.html, app.js, commitment.js, keystore.js, scene.js (Three.js), flatscene.js (2D fallback)
+contracts           channel.wasm (pinned upstream build), SOURCE.md
+integration         testnet tests (build tag `integration`)
+```
+
+API (full spec in [`openapi.yaml`](openapi.yaml)):
+
+| Method | Path | |
+|---|---|---|
+| GET | `/health` | status, operator account, timing |
+| GET | `/models` | price list for quoting |
+| POST | `/jobs` | `{model: cube\|vase}` → layers and prices |
+| POST | `/jobs/{id}/channel` | `{commitment_key}` → deploys the channel |
+| POST | `/jobs/{id}/pay` | `{amount, signature}` for the next layer |
+| POST | `/jobs/{id}/stop` | stop and close with the last signature |
+| GET | `/jobs/{id}` | state |
+| GET | `/jobs/{id}/events` | SSE: progress and payments |
+| POST | `/demo/jobs/{id}/payer-close-start` | demo only: the server, as payer, calls `close_start` |
+
+The UI is a static page (vanilla JS, three.js r188 vendored). The commitment
+private key is a non-extractable WebCrypto Ed25519 key kept in IndexedDB, so it
+survives a reload and never leaves the browser. It needs a browser with WebCrypto
+Ed25519 (Chrome 137+, Firefox 129+, Safari 17+). Without WebGL it falls back to a
+2D profile view. `/#watch=<job id>` is a read-only view.
+
+## Configuration
+
+See [`.env.example`](.env.example). Copy it to `.env` to override; `docker compose`
+picks it up if present. `PAYPRINT_RECIPIENT_SECRET` is the operator's **testnet**
+seed; if empty, one is generated on first start and kept in the SQLite volume.
+Secrets are never logged or returned by the API, and `.env` is git-ignored.
+
+## Tests and what was verified
+
+| Layer | How | Network |
+|---|---|---|
+| Commitment encoding | golden bytes from on-chain `prepare_commitment` (Go test + in-browser self-test) | no |
+| Payment rules, all rejections | `internal/job`, `internal/service` (each rejection rule) | no |
+| Pause, timeout, stop, close retry, restart recovery, concurrency | `internal/service` with a test-only fake chain (`internal/fakechain`) | no |
+| HTTP API, error codes, SSE replay | `internal/api` | no |
+| Full cycle, payer close_start, restart mid-job, interrupted deploy | `make integration` | testnet |
+| Browser-less end-to-end | `make demo` / container demo | testnet |
+
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs gofmt, go vet,
+staticcheck, `node --check` for the UI, the unit tests with `-race`, the build, a
+check that `contracts/channel.wasm` matches the pinned hash, and `docker build`.
+The testnet integration test is a separate manual workflow
+([`testnet.yml`](.github/workflows/testnet.yml)), because it depends on public
+testnet services.
+
+The UI was exercised against testnet in a browser without WebGL (2D fallback: order,
+auto-signing, pause on withheld payment, reload and resume, stop, demo close_start,
+server-down errors). The 3D renderer (`scene.js`) was checked only on a standalone page fed with real job data (the screenshot at the top); the full page with WebGL was not driven end to end.
+
+## Limitations and what is mocked
+
+Stated plainly, so nothing here is mistaken for production-ready:
+
+* **Printer is simulated.** `printer.Simulator` waits `PAYPRINT_LAYER_TIME` per
+  layer. A real driver (OctoPrint/Moonraker, G-code per layer) would implement the
+  same `Printer` interface. Models are two built-in parametric shapes, not STL slicing.
+* **The server plays the payer on testnet.** It creates a payer account per job
+  with friendbot and deploys the channel from it, and it stores that payer's
+  testnet secret in SQLite (used only for the demo `close_start` button). In
+  production the customer's wallet would deploy the channel and send the
+  channel id; the server would never hold payer keys. The commitment key is
+  already generated and kept in the browser.
+* **The contract is not audited** (upstream says so), and neither is this code.
+* **API is unauthenticated.** Job ids are random 64-bit values. Anyone who knows an
+  id can read the job or stop it. Stopping is harmless to the customer's money
+  (it closes with what they signed), but a real deployment should require a
+  signature by the commitment key for `stop`.
+* **If nothing was paid**, the operator has no signature to close with. The payer
+  reclaims the deposit with `close_start` and, after the waiting period, `refund`,
+  as the contract intends; the demo does not automate that.
+* **Granularity is one layer.** Stopping during a layer that was already signed
+  aborts it but keeps it paid. Payment is signed when the previous layer finishes,
+  so at most one layer is in flight.
+* **Deposit = full price**, which keeps the demo simple. The contract supports
+  `top_up`, so a rolling smaller deposit would work too.
+* The close_start watcher polls (`PAYPRINT_WATCH_EVERY`, 5 s). If the server is down
+  longer than the waiting period (about 10 min at 120 ledgers), the operator can
+  lose unclosed funds. That is an inherent property of the channel design, and the
+  waiting period is configurable.
+* If the server crashes after a close transaction lands but before it is recorded,
+  the restart sends close again. That is safe (the contract pays only the
+  difference), but the recorded close tx hash is the second one.
+
+## Licenses
+
+PayPrint is Apache-2.0 ([LICENSE](LICENSE)). `contracts/channel.wasm` is built
+unmodified from stellar-experimental/one-way-channel (Apache-2.0).
+`web/static/vendor/three` is three.js r188 (MIT, license file alongside).
