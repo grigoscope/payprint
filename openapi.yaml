@@ -36,6 +36,25 @@ paths:
                       printer: { type: string, example: simulator }
                       wasm_hash: { type: string }
                       explorer: { type: string }
+  /models:
+    get:
+      summary: Price list (layers and deposit per model), for quoting before ordering
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  models:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        model: { type: string }
+                        deposit: { type: integer, format: int64 }
+                        layers: { type: array, items: { $ref: "#/components/schemas/Layer" } }
   /jobs:
     post:
       summary: Create a job for a model; returns layers and prices
