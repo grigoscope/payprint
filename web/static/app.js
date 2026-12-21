@@ -1,0 +1,427 @@
+// PayPrint browser client. Vanilla JS, no build step.
+import { FlatScene } from "./flatscene.js";
+import { networkId, signCommitment, selfTest, ed25519Supported } from "./commitment.js";
+import { createKey, loadKey } from "./keystore.js";
+
+const $ = (id) => document.getElementById(id);
+const ACTIVE = ["ready", "printing", "paused"];
+const CURRENT_KEY = "payprint.currentJob";
+
+const state = {
+  info: null,
+  models: {},       // model -> quote {layers, deposit}
+  job: null,
+  quote: null,      // layers as priced when the job was created; the client signs only these amounts
+  key: null,        // { privateKey, publicHex }
+  netId: null,
+  paying: false,
+  lastSigned: 0,
+  printingIndex: 0,
+  events: null,
+  busy: false,
+};
+
+// Three.js view; falls back to a 2D profile if WebGL is unavailable.
+let scene;
+try {
+  const { PrintScene } = await import("./scene.js");
+  scene = new PrintScene($("scene"));
+} catch (e) {
+  console.warn("3D view unavailable, using 2D fallback:", e);
+  $("scene").innerHTML = "";
+  scene = new FlatScene($("scene"));
+}
+
+// ---------- formatting (integers only) ----------
+const STROOPS = 10_000_000n;
+function xlm(stroops) {
+  if (stroops === undefined || stroops === null) return "-";
+  const v = BigInt(stroops);
+  const whole = v / STROOPS, frac = (v % STROOPS).toString().padStart(7, "0").replace(/0+$/, "");
+  return `${whole}${frac ? "." + frac : ""} XLM`;
+}
+const fmt = (s) => `${xlm(s)} <small class="muted">(${Number(s).toLocaleString("en-US")} stroops)</small>`;
+const short = (h) => (h ? `${h.slice(0, 8)}…${h.slice(-6)}` : "");
+
+// ---------- API ----------
+class ApiError extends Error {
+  constructor(status, body) {
+    super(body?.error || `HTTP ${status}`);
+    this.status = status;
+    this.code = body?.code;
+    this.body = body;
+  }
+}
+
+async function api(method, path, body) {
+  let resp;
+  try {
+    resp = await fetch(path, {
+      method,
+      headers: body ? { "Content-Type": "application/json" } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch (e) {
+    throw new Error(`Server unreachable: ${e.message}`);
+  }
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw new ApiError(resp.status, data);
+  return data;
+}
+
+function banner(msg, kind = "error") {
+  const b = $("banner");
+  if (!msg) { b.hidden = true; return; }
+  b.className = "banner" + (kind === "info" ? " info" : "");
+  b.innerHTML = msg;
+  b.hidden = false;
+}
+
+// ---------- rendering ----------
+function render() {
+  const j = state.job;
+  const info = state.info;
+  const busy = state.busy;
+  $("startBtn").disabled = busy || !info || !!(j && j.state !== "closed") || state.watchOnly;
+  $("startBtn").hidden = !!(j && j.state === "closed");
+  $("newBtn").hidden = !(j && j.state === "closed");
+  $("stopBtn").disabled = busy || !j || !ACTIVE.includes(j.state) || state.watchOnly;
+  $("model").disabled = busy || !!(j && j.state !== "closed");
+  $("closeStartBtn").disabled = busy || !j || !ACTIVE.includes(j.state) || state.watchOnly;
+  $("demoBox").hidden = !(info && info.demo);
+
+  if (!j) {
+    const q = state.models[$("model").value];
+    $("layerNow").textContent = 0;
+    $("layerTotal").textContent = q ? q.layers.length : 0;
+    setBadge("idle");
+    for (const id of ["deposit", "paid", "remaining", "paidLayers", "nextAmount"]) $(id).textContent = "-";
+    $("links").innerHTML = "";
+    $("progressPaid").style.width = $("progressPrinted").style.width = "0";
+    $("closeStartWarn").hidden = true;
+    return;
+  }
+  $("layerNow").textContent = j.printed_layers;
+  $("layerTotal").textContent = j.layer_count;
+  setBadge(j.state, j.reason);
+  $("deposit").innerHTML = fmt(j.deposit);
+  $("paid").innerHTML = fmt(j.paid);
+  $("remaining").innerHTML = fmt(j.remaining);
+  $("paidLayers").textContent = `${j.paid_layers} / ${j.layer_count}`;
+  $("nextAmount").innerHTML = j.next_amount ? fmt(j.next_amount) : "-";
+  $("progressPaid").style.width = `${(100 * j.paid_layers) / j.layer_count}%`;
+  $("progressPrinted").style.width = `${(100 * j.printed_layers) / j.layer_count}%`;
+
+  const links = [];
+  if (j.links?.channel) links.push(`Channel <a href="${j.links.channel}" target="_blank" rel="noopener">${short(j.channel_id)}</a>`);
+  if (j.links?.open_tx) links.push(`Open + deposit tx <a href="${j.links.open_tx}" target="_blank" rel="noopener">${short(j.open_tx)}</a>`);
+  if (j.links?.close_tx) links.push(`Close tx <a href="${j.links.close_tx}" target="_blank" rel="noopener">${short(j.close_tx)}</a>`);
+  if (j.state === "closing") links.push(`<span class="spinner"></span>Closing on testnet${j.close_attempts ? ` (attempt ${j.close_attempts + 1})` : ""}...`);
+  if (j.state === "closed" && !j.close_tx) links.push("Nothing was paid, so there was nothing to close with.");
+  $("links").innerHTML = links.map((l) => `<li>${l}</li>`).join("");
+
+  const w = $("closeStartWarn");
+  if (j.close_start_effective_ledger) {
+    w.hidden = false;
+    w.textContent = j.state === "closed"
+      ? `The payer started a unilateral close (effective at ledger ${j.close_start_effective_ledger}); the operator closed first with the latest signature.`
+      : `Payer called close_start, effective at ledger ${j.close_start_effective_ledger}. Closing with the latest signature...`;
+  } else {
+    w.hidden = true;
+  }
+
+  if (j.last_error && j.state === "closing") banner(`Close failed, retrying: ${escapeHtml(j.last_error)}`);
+
+  scene.update({
+    printed: j.printed_layers,
+    printingIndex: j.state === "printing" ? state.printingIndex : 0,
+    layerTimeMs: info?.layer_time_ms,
+    defect: j.state !== "printing" && j.reason === "client_stop",
+  });
+}
+
+function setBadge(s, reason) {
+  const b = $("stateBadge");
+  const labels = { completed: "completed", client_stop: "stopped by client", payment_timeout: "stopped: no payment", payer_close_start: "closed after payer close_start" };
+  b.textContent = s === "closed" && reason ? labels[reason] || reason : s;
+  b.className = `badge state-${s}`;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function describe(e) {
+  const d = e.data || {};
+  switch (e.type) {
+    case "job_created": return [`Order created: ${d.model}, ${d.layers} layers, price ${xlm(d.total)}`];
+    case "channel_opening": return [`Opening payment channel, deposit ${xlm(d.deposit)}...`];
+    case "channel_opened": return [`Channel open ${short(d.channel_id)}, deposit ${xlm(d.deposit)}`, "good"];
+    case "open_failed": return [`Channel open failed: ${d.error}`, "bad"];
+    case "payment_accepted": return [`Signed layer ${d.layer}: +${xlm(d.price)}, cumulative ${xlm(d.amount)}`, "good"];
+    case "payment_rejected": return [`Payment rejected: ${d.error}`, "bad"];
+    case "layer_started": return [`Printing layer ${d.layer}`];
+    case "layer_printed": return [`Layer ${d.layer}/${d.of} done`];
+    case "layer_aborted": return [`Layer ${d.layer} aborted`, "bad"];
+    case "paused": return [`Paused: no signature for layer ${d.waiting_for_layer}. Auto-stop in ${Math.round(d.stop_in_ms / 1000)} s`, "bad"];
+    case "resumed": return ["Payment received, resuming", "good"];
+    case "recovered": return [`Server restarted; job restored (${d.paid_layers} paid, ${d.printed_layers} printed)`];
+    case "close_start_detected": return [`Payer close_start seen at ledger ${d.ledger}; ${d.ledgers_left} ledgers to react`, "bad"];
+    case "stopping": return [`Stopping (${d.reason}): operator gets ${xlm(d.paid)}, refund ${xlm(d.refund)}`];
+    case "close_failed": return [`Close attempt ${d.attempt} failed: ${d.error}`, "bad"];
+    case "closed": return [d.tx ? `Channel closed: operator ${xlm(d.paid)}, payer refund ${xlm(d.refund)}` : `Closed: ${d.note || "no channel"}`, "good"];
+    default: return [e.type];
+  }
+}
+
+function logEvent(e) {
+  const [text, cls] = describe(e);
+  const li = document.createElement("li");
+  if (cls) li.className = cls;
+  const t = new Date(e.at);
+  li.innerHTML = `<time>${t.toLocaleTimeString()}</time>${escapeHtml(text)}`;
+  $("events").prepend(li);
+}
+
+// ---------- flow ----------
+async function refresh() {
+  if (!state.job) return;
+  try {
+    state.job = await api("GET", `/jobs/${state.job.id}`);
+  } catch (e) {
+    banner(`Could not load the job: ${escapeHtml(e.message)}`);
+    return;
+  }
+  render();
+  maybePay();
+}
+
+let refreshTimer = null;
+function scheduleRefresh() {
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(refresh, 60);
+}
+
+function subscribe(jobId) {
+  if (state.events) state.events.close();
+  $("events").innerHTML = "";
+  const es = new EventSource(`/jobs/${jobId}/events`);
+  state.events = es;
+  es.onopen = () => { $("live").textContent = "live"; $("live").className = "live on"; };
+  es.onerror = () => { $("live").textContent = "reconnecting..."; $("live").className = "live"; };
+  es.onmessage = () => {};
+  const types = ["job_created", "channel_opening", "channel_opened", "open_failed", "payment_accepted", "payment_rejected", "layer_started",
+    "layer_printed", "layer_aborted", "paused", "resumed", "recovered", "close_start_detected", "stopping", "close_failed", "closed"];
+  for (const t of types) {
+    es.addEventListener(t, (m) => {
+      const e = JSON.parse(m.data);
+      logEvent(e);
+      if (t === "layer_started") state.printingIndex = e.data.layer;
+      if (t === "layer_printed" || t === "layer_aborted") state.printingIndex = 0;
+      if (t === "closed") { es.close(); $("live").textContent = "finished"; $("live").className = "live"; }
+      scheduleRefresh();
+    });
+  }
+}
+
+/** Signs the next layer if auto-pay is on and the printer is waiting for it. */
+async function maybePay() {
+  const j = state.job;
+  if (!j || state.paying || !$("autopay").checked || !state.key) return;
+  if (!ACTIVE.includes(j.state) || j.paid_layers >= j.layer_count) return;
+  if (j.paid_layers !== j.printed_layers) return; // pay only when the printer is ready for the next layer
+  await payNext();
+}
+
+async function payNext() {
+  const j = state.job;
+  state.paying = true;
+  try {
+    // Never trust the server for the amount: sign exactly the cumulative
+    // price of the next layer from the quote taken at order time.
+    const layer = state.quote?.[j.paid_layers];
+    if (!layer) throw new Error("No quote for the next layer");
+    const amount = layer.cumulative;
+    if (amount !== j.next_amount) throw new Error(`Server asks for ${j.next_amount} stroops, quote says ${amount}. Not signing.`);
+    if (amount > j.deposit || amount <= state.lastSigned) throw new Error("Refusing to sign a non-increasing amount or more than the deposit.");
+    const signature = await signCommitment(state.key.privateKey, state.netId, j.channel_id, amount);
+    const r = await api("POST", `/jobs/${j.id}/pay`, { amount, signature });
+    state.lastSigned = amount;
+    state.job = r.job;
+    banner(null);
+  } catch (e) {
+    if (e instanceof ApiError && e.body?.job) state.job = e.body.job;
+    banner(`Payment failed: ${escapeHtml(e.message)}`);
+  } finally {
+    state.paying = false;
+    render();
+  }
+}
+
+async function start() {
+  const model = $("model").value;
+  state.busy = true;
+  banner(null);
+  render();
+  try {
+    const job = await api("POST", "/jobs", { model });
+    state.job = job;
+    state.quote = job.layers.map((l) => ({ index: l.index, cumulative: l.cumulative }));
+    localStorage.setItem(CURRENT_KEY, JSON.stringify({ id: job.id, quote: state.quote }));
+    scene.setLayers(job.layers);
+    subscribe(job.id);
+    state.key = await createKey(job.id);
+    render();
+    banner('<span class="spinner"></span>Deploying the payment channel on Stellar testnet and depositing the full price. This usually takes 10-30 s...', "info");
+    state.job = await api("POST", `/jobs/${job.id}/channel`, { commitment_key: state.key.publicHex });
+    banner(null);
+  } catch (e) {
+    const retry = state.job && state.job.state !== "closed";
+    banner(`Could not start: ${escapeHtml(e.message)}${retry ? ' <button id="retryOpen">Retry opening the channel</button>' : ""}`);
+    $("retryOpen")?.addEventListener("click", retryOpen);
+  } finally {
+    state.busy = false;
+    await refresh();
+  }
+}
+
+async function retryOpen() {
+  state.busy = true;
+  banner('<span class="spinner"></span>Retrying channel open on testnet...', "info");
+  try {
+    state.job = await api("POST", `/jobs/${state.job.id}/channel`, { commitment_key: state.key.publicHex });
+    banner(null);
+  } catch (e) {
+    banner(`Channel open failed again: ${escapeHtml(e.message)} <button id="retryOpen">Retry</button>`);
+    $("retryOpen")?.addEventListener("click", retryOpen);
+  } finally {
+    state.busy = false;
+    await refresh();
+  }
+}
+
+async function stop() {
+  state.busy = true;
+  render();
+  try {
+    state.job = await api("POST", `/jobs/${state.job.id}/stop`);
+  } catch (e) {
+    banner(`Stop failed: ${escapeHtml(e.message)}`);
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function payerCloseStart() {
+  state.busy = true;
+  render();
+  banner('<span class="spinner"></span>Demo payer is calling close_start on testnet...', "info");
+  try {
+    const r = await api("POST", `/demo/jobs/${state.job.id}/payer-close-start`);
+    banner(`Payer close_start submitted: <a target="_blank" rel="noopener" href="${state.info.explorer}/tx/${r.tx}">${short(r.tx)}</a>. Waiting for the operator's watcher...`, "info");
+  } catch (e) {
+    banner(`close_start failed: ${escapeHtml(e.message)}`);
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+function newOrder() {
+  if (state.events) state.events.close();
+  localStorage.removeItem(CURRENT_KEY);
+  Object.assign(state, { job: null, quote: null, key: null, lastSigned: 0, printingIndex: 0 });
+  $("events").innerHTML = "";
+  $("live").textContent = "offline";
+  banner(null);
+  showQuote();
+  render();
+}
+
+function showQuote() {
+  const q = state.models[$("model").value];
+  if (!q) return;
+  if (!state.job) scene.setLayers(q.layers);
+  const first = q.layers[0].price;
+  $("quote").innerHTML = `<b>${q.layers.length}</b> layers · <b>${xlm(q.deposit)}</b> total · first layer ${xlm(first)}. The full price is deposited; unused funds come back when you stop.`;
+  render();
+}
+
+async function resume() {
+  // #watch=<job id>: read-only view of any job (no key, never pays).
+  const watch = new URLSearchParams(location.hash.slice(1)).get("watch");
+  if (watch) {
+    try {
+      state.watchOnly = true;
+      state.job = await api("GET", `/jobs/${encodeURIComponent(watch)}`);
+      $("model").value = state.job.model;
+      $("autopay").checked = false;
+      $("autopay").disabled = true;
+      showQuote();
+      scene.setLayers(state.job.layers);
+      subscribe(state.job.id);
+      banner(`Watching job ${escapeHtml(state.job.id)} (read-only).`, "info");
+    } catch (e) {
+      banner(`Cannot watch job: ${escapeHtml(e.message)}`);
+    }
+    return;
+  }
+  const saved = JSON.parse(localStorage.getItem(CURRENT_KEY) || "null");
+  if (!saved) return;
+  try {
+    const job = await api("GET", `/jobs/${saved.id}`);
+    state.job = job;
+    state.quote = saved.quote;
+    state.key = await loadKey(job.id);
+    state.lastSigned = job.paid;
+    $("model").value = job.model;
+    showQuote();
+    scene.setLayers(job.layers);
+    subscribe(job.id);
+    if (!state.key && ACTIVE.includes(job.state)) banner("The signing key for this order is not in this browser, so it cannot pay. Stop the order or start a new one.");
+    render();
+    maybePay();
+  } catch {
+    localStorage.removeItem(CURRENT_KEY);
+  }
+}
+
+window.addEventListener("error", (e) => banner(`Unexpected error: ${escapeHtml(e.message)}`));
+window.addEventListener("unhandledrejection", (e) => banner(`Unexpected error: ${escapeHtml(e.reason?.message || e.reason)}`));
+
+window.addEventListener("hashchange", () => location.reload());
+
+async function init() {
+  $("startBtn").addEventListener("click", start);
+  $("stopBtn").addEventListener("click", stop);
+  $("newBtn").addEventListener("click", newOrder);
+  $("closeStartBtn").addEventListener("click", payerCloseStart);
+  $("model").addEventListener("change", showQuote);
+  $("autopay").addEventListener("change", () => { render(); maybePay(); });
+
+  if (!window.isSecureContext || !(await ed25519Supported())) {
+    banner("This browser does not support WebCrypto Ed25519 (needs Chrome 137+, Firefox 129+ or Safari 17+, over http://localhost or https). The commitment key must be generated in the browser.");
+    return;
+  }
+  state.netId = await networkId();
+  const ok = await selfTest();
+  $("selftest").textContent = ok ? "commitment encoder: matches on-chain test vector" : "commitment encoder: MISMATCH";
+  if (!ok) { banner("Commitment encoder self-test failed; refusing to sign."); return; }
+
+  try {
+    const h = await api("GET", "/health");
+    state.info = h.info;
+    $("operator").textContent = h.info.recipient || "-";
+    const m = await api("GET", "/models");
+    for (const q of m.models) state.models[q.model] = q;
+  } catch (e) {
+    banner(`Server not available: ${escapeHtml(e.message)}`);
+    return;
+  }
+  showQuote();
+  await resume();
+  render();
+}
+
+init().catch((e) => banner(`Startup failed: ${escapeHtml(e.stack || e.message)}`));

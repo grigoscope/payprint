@@ -230,3 +230,12 @@ func TestSSEReplayAndResume(t *testing.T) {
 		t.Fatalf("resume ids %v", rest)
 	}
 }
+
+func TestModels(t *testing.T) {
+	h := newHarness(t)
+	code, body := h.do("GET", "/models", nil)
+	models, _ := body["models"].([]any)
+	if code != 200 || len(models) != 2 {
+		t.Fatalf("%d %v", code, body)
+	}
+}

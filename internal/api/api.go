@@ -27,6 +27,12 @@ type Info struct {
 	Printer   string `json:"printer"`
 	WasmHash  string `json:"wasm_hash,omitempty"`
 	Explorer  string `json:"explorer"`
+	// Timing, so the UI can animate and show countdowns.
+	LayerTimeMS  int64 `json:"layer_time_ms,omitempty"`
+	PauseAfterMS int64 `json:"pause_after_ms,omitempty"`
+	StopAfterMS  int64 `json:"stop_after_ms,omitempty"`
+	// Demo says whether the demo-only payer endpoints are enabled.
+	Demo bool `json:"demo"`
 }
 
 // Server is the HTTP handler.
@@ -42,6 +48,7 @@ type Server struct {
 func New(svc *service.Service, info Info, static fs.FS, log *slog.Logger) *Server {
 	s := &Server{svc: svc, info: info, log: log, openTimeout: 3 * time.Minute, mux: http.NewServeMux()}
 	s.mux.HandleFunc("GET /health", s.health)
+	s.mux.HandleFunc("GET /models", s.models)
 	s.mux.HandleFunc("POST /jobs", s.createJob)
 	s.mux.HandleFunc("GET /jobs/{id}", s.getJob)
 	s.mux.HandleFunc("POST /jobs/{id}/channel", s.openChannel)
@@ -61,6 +68,7 @@ type DemoPayer interface {
 
 // EnableDemo registers demo-only endpoints that act as the payer.
 func (s *Server) EnableDemo(d DemoPayer) {
+	s.info.Demo = true
 	s.mux.HandleFunc("POST /demo/jobs/{id}/payer-close-start", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
 		defer cancel()
@@ -154,6 +162,26 @@ func (s *Server) view(j *job.Job) JobView {
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "info": s.info})
+}
+
+type modelQuote struct {
+	Model   string      `json:"model"`
+	Layers  []job.Layer `json:"layers"`
+	Deposit int64       `json:"deposit"`
+}
+
+// models returns the price list, so a client can quote before ordering.
+func (s *Server) models(w http.ResponseWriter, _ *http.Request) {
+	var out []modelQuote
+	for _, m := range job.Models {
+		layers, err := job.BuildLayers(m)
+		if err != nil {
+			s.internal(w, err)
+			return
+		}
+		out = append(out, modelQuote{Model: m, Layers: layers, Deposit: layers[len(layers)-1].Cumulative})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": out})
 }
 
 type createReq struct {

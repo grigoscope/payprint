@@ -136,6 +136,7 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 	h := api.New(svc, api.Info{
 		Network: "testnet", Recipient: backend.Recipient(), Printer: "simulator",
 		WasmHash: backend.WasmHash(), Explorer: "https://stellar.expert/explorer/testnet",
+		LayerTimeMS: cfg.LayerTime.Milliseconds(), PauseAfterMS: cfg.PauseAfter.Milliseconds(), StopAfterMS: cfg.StopAfter.Milliseconds(),
 	}, web.Static(), log)
 	if cfg.DemoEndpoints {
 		h.EnableDemo(demoPayer{st: st, svc: svc, b: backend})
