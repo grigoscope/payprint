@@ -1,0 +1,478 @@
+// Package chain talks to Stellar testnet: it uploads and deploys the
+// one-way-channel contract, invokes it, and builds/verifies commitments.
+package chain
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/stellar/go-stellar-sdk/clients/rpcclient"
+	"github.com/stellar/go-stellar-sdk/keypair"
+	"github.com/stellar/go-stellar-sdk/network"
+	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
+	"github.com/stellar/go-stellar-sdk/strkey"
+	"github.com/stellar/go-stellar-sdk/txnbuild"
+	"github.com/stellar/go-stellar-sdk/xdr"
+)
+
+// Testnet defaults. This project never talks to mainnet.
+const (
+	TestnetRPCURL       = "https://soroban-testnet.stellar.org"
+	TestnetFriendbotURL = "https://friendbot.stellar.org"
+	TestnetPassphrase   = network.TestNetworkPassphrase
+)
+
+// Config configures a Client.
+type Config struct {
+	RPCURL       string
+	FriendbotURL string
+	Passphrase   string
+	HTTPClient   *http.Client
+}
+
+// Client is a small Soroban client built on the Stellar Go SDK.
+type Client struct {
+	rpc        *rpcclient.Client
+	http       *http.Client
+	friendbot  string
+	passphrase string
+	networkID  [32]byte
+}
+
+// New returns a Client. It refuses any network other than testnet.
+func New(cfg Config) (*Client, error) {
+	if cfg.RPCURL == "" {
+		cfg.RPCURL = TestnetRPCURL
+	}
+	if cfg.FriendbotURL == "" {
+		cfg.FriendbotURL = TestnetFriendbotURL
+	}
+	if cfg.Passphrase == "" {
+		cfg.Passphrase = TestnetPassphrase
+	}
+	if cfg.Passphrase != TestnetPassphrase {
+		return nil, errors.New("only Stellar testnet is supported")
+	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	return &Client{
+		rpc:        rpcclient.NewClient(cfg.RPCURL, cfg.HTTPClient),
+		http:       cfg.HTTPClient,
+		friendbot:  cfg.FriendbotURL,
+		passphrase: cfg.Passphrase,
+		networkID:  sha256.Sum256([]byte(cfg.Passphrase)),
+	}, nil
+}
+
+// NetworkID is sha256 of the network passphrase.
+func (c *Client) NetworkID() [32]byte { return c.networkID }
+
+// Passphrase returns the network passphrase.
+func (c *Client) Passphrase() string { return c.passphrase }
+
+// NativeTokenID returns the contract id of the native XLM Stellar Asset Contract.
+func (c *Client) NativeTokenID() (string, error) {
+	id, err := xdr.MustNewNativeAsset().ContractID(c.passphrase)
+	if err != nil {
+		return "", err
+	}
+	return strkey.Encode(strkey.VersionByteContract, id[:])
+}
+
+// Fund creates and funds a testnet account via friendbot. An account that
+// already exists is not an error.
+func (c *Client) Fund(ctx context.Context, address string) error {
+	u := c.friendbot + "?addr=" + url.QueryEscape(address)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("friendbot: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	if strings.Contains(string(body), "createAccountAlreadyExist") {
+		return nil
+	}
+	return fmt.Errorf("friendbot: status %d: %s", resp.StatusCode, truncate(string(body), 300))
+}
+
+// LatestLedger returns the latest ledger sequence.
+func (c *Client) LatestLedger(ctx context.Context) (uint32, error) {
+	r, err := c.rpc.GetLatestLedger(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return r.Sequence, nil
+}
+
+// TxResult is the outcome of a submitted transaction.
+type TxResult struct {
+	Hash       string
+	Ledger     uint32
+	FeeCharged int64 // stroops paid by the source account
+	Return     xdr.ScVal
+}
+
+// UploadWasm installs contract code and returns its hash.
+func (c *Client) UploadWasm(ctx context.Context, src *keypair.Full, wasm []byte) ([32]byte, TxResult, error) {
+	hash := sha256.Sum256(wasm)
+	hf := xdr.HostFunction{Type: xdr.HostFunctionTypeHostFunctionTypeUploadContractWasm, Wasm: &wasm}
+	res, err := c.submit(ctx, src, hf)
+	return hash, res, err
+}
+
+// ChannelParams are the one-way-channel constructor arguments.
+type ChannelParams struct {
+	WasmHash            [32]byte
+	Token               string // C... token contract (native SAC)
+	From                string // G... funder, must be the tx source
+	CommitmentKey       [32]byte
+	To                  string // G... recipient
+	Amount              int64  // initial deposit, stroops
+	RefundWaitingPeriod uint32 // ledgers
+}
+
+// DeployChannel deploys a new channel contract with the funder as deployer.
+// The funder authorizes the deposit as the transaction source account.
+func (c *Client) DeployChannel(ctx context.Context, funder *keypair.Full, p ChannelParams) (string, TxResult, error) {
+	if funder.Address() != p.From {
+		return "", TxResult{}, errors.New("funder keypair must match From")
+	}
+	deployer, err := AccountAddress(funder.Address())
+	if err != nil {
+		return "", TxResult{}, err
+	}
+	token, err := ContractAddress(p.Token)
+	if err != nil {
+		return "", TxResult{}, err
+	}
+	from, err := AccountAddress(p.From)
+	if err != nil {
+		return "", TxResult{}, err
+	}
+	to, err := AccountAddress(p.To)
+	if err != nil {
+		return "", TxResult{}, err
+	}
+	var salt xdr.Uint256
+	if _, err := rand.Read(salt[:]); err != nil {
+		return "", TxResult{}, err
+	}
+	preimage := xdr.ContractIdPreimage{
+		Type:        xdr.ContractIdPreimageTypeContractIdPreimageFromAddress,
+		FromAddress: &xdr.ContractIdPreimageFromAddress{Address: deployer, Salt: salt},
+	}
+	id, err := c.contractID(preimage)
+	if err != nil {
+		return "", TxResult{}, err
+	}
+	wasmHash := xdr.Hash(p.WasmHash)
+	ck := xdr.ScBytes(p.CommitmentKey[:])
+	rwp := xdr.Uint32(p.RefundWaitingPeriod)
+	hf := xdr.HostFunction{
+		Type: xdr.HostFunctionTypeHostFunctionTypeCreateContractV2,
+		CreateContractV2: &xdr.CreateContractArgsV2{
+			ContractIdPreimage: preimage,
+			Executable:         xdr.ContractExecutable{Type: xdr.ContractExecutableTypeContractExecutableWasm, WasmHash: &wasmHash},
+			ConstructorArgs: []xdr.ScVal{
+				{Type: xdr.ScValTypeScvAddress, Address: &token},
+				{Type: xdr.ScValTypeScvAddress, Address: &from},
+				{Type: xdr.ScValTypeScvBytes, Bytes: &ck},
+				{Type: xdr.ScValTypeScvAddress, Address: &to},
+				I128(p.Amount),
+				{Type: xdr.ScValTypeScvU32, U32: &rwp},
+			},
+		},
+	}
+	res, err := c.submit(ctx, funder, hf)
+	return id, res, err
+}
+
+// Invoke calls a contract function in a transaction signed by src. All
+// require_auth calls must be for src (source-account authorization).
+func (c *Client) Invoke(ctx context.Context, src *keypair.Full, contractID, fn string, args ...xdr.ScVal) (TxResult, error) {
+	hf, err := invokeHF(contractID, fn, args)
+	if err != nil {
+		return TxResult{}, err
+	}
+	return c.submit(ctx, src, hf)
+}
+
+// Read simulates a read-only call and returns its result. source is any
+// existing account; it does not sign.
+func (c *Client) Read(ctx context.Context, source, contractID, fn string, args ...xdr.ScVal) (xdr.ScVal, error) {
+	hf, err := invokeHF(contractID, fn, args)
+	if err != nil {
+		return xdr.ScVal{}, err
+	}
+	acc, err := c.rpc.LoadAccount(ctx, source)
+	if err != nil {
+		return xdr.ScVal{}, fmt.Errorf("load account: %w", err)
+	}
+	op := &txnbuild.InvokeHostFunction{HostFunction: hf}
+	tx, err := c.buildTx(acc, op, txnbuild.MinBaseFee, false)
+	if err != nil {
+		return xdr.ScVal{}, err
+	}
+	sim, err := c.simulate(ctx, tx)
+	if err != nil {
+		return xdr.ScVal{}, err
+	}
+	return simReturn(sim)
+}
+
+// ReadI128 is Read for functions returning i128 (balance, withdrawn, ...).
+func (c *Client) ReadI128(ctx context.Context, source, contractID, fn string, args ...xdr.ScVal) (int64, error) {
+	v, err := c.Read(ctx, source, contractID, fn, args...)
+	if err != nil {
+		return 0, err
+	}
+	return ScI128ToInt64(v)
+}
+
+// Balance returns the token balance of an address (G... or C...).
+func (c *Client) Balance(ctx context.Context, source, tokenID, holder string) (int64, error) {
+	var addr xdr.ScAddress
+	var err error
+	if strings.HasPrefix(holder, "C") {
+		addr, err = ContractAddress(holder)
+	} else {
+		addr, err = AccountAddress(holder)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return c.ReadI128(ctx, source, tokenID, "balance", xdr.ScVal{Type: xdr.ScValTypeScvAddress, Address: &addr})
+}
+
+// PrepareCommitment calls the contract's own prepare_commitment through
+// simulation. Used to cross-check CommitmentBytes.
+func (c *Client) PrepareCommitment(ctx context.Context, source, channelID string, amount int64) ([]byte, error) {
+	v, err := c.Read(ctx, source, channelID, "prepare_commitment", I128(amount))
+	if err != nil {
+		return nil, err
+	}
+	b, ok := v.GetBytes()
+	if !ok {
+		return nil, fmt.Errorf("prepare_commitment returned %s", v.Type)
+	}
+	return b, nil
+}
+
+// Close calls close(amount, sig) as the recipient.
+func (c *Client) Close(ctx context.Context, recipient *keypair.Full, channelID string, amount int64, sig []byte) (TxResult, error) {
+	s := xdr.ScBytes(sig)
+	return c.Invoke(ctx, recipient, channelID, "close", I128(amount), xdr.ScVal{Type: xdr.ScValTypeScvBytes, Bytes: &s})
+}
+
+func invokeHF(contractID, fn string, args []xdr.ScVal) (xdr.HostFunction, error) {
+	addr, err := ContractAddress(contractID)
+	if err != nil {
+		return xdr.HostFunction{}, err
+	}
+	if args == nil {
+		args = []xdr.ScVal{}
+	}
+	return xdr.HostFunction{
+		Type: xdr.HostFunctionTypeHostFunctionTypeInvokeContract,
+		InvokeContract: &xdr.InvokeContractArgs{
+			ContractAddress: addr,
+			FunctionName:    xdr.ScSymbol(fn),
+			Args:            args,
+		},
+	}, nil
+}
+
+func (c *Client) contractID(preimage xdr.ContractIdPreimage) (string, error) {
+	hp := xdr.HashIdPreimage{
+		Type:       xdr.EnvelopeTypeEnvelopeTypeContractId,
+		ContractId: &xdr.HashIdPreimageContractId{NetworkId: xdr.Hash(c.networkID), ContractIdPreimage: preimage},
+	}
+	b, err := hp.MarshalBinary()
+	if err != nil {
+		return "", err
+	}
+	h := sha256.Sum256(b)
+	return strkey.Encode(strkey.VersionByteContract, h[:])
+}
+
+func (c *Client) buildTx(acc txnbuild.Account, op *txnbuild.InvokeHostFunction, fee int64, incSeq bool) (*txnbuild.Transaction, error) {
+	return txnbuild.NewTransaction(txnbuild.TransactionParams{
+		SourceAccount:        acc,
+		IncrementSequenceNum: incSeq,
+		Operations:           []txnbuild.Operation{op},
+		BaseFee:              fee,
+		Preconditions:        txnbuild.Preconditions{TimeBounds: txnbuild.NewTimeout(120)},
+	})
+}
+
+func (c *Client) simulate(ctx context.Context, tx *txnbuild.Transaction) (protocol.SimulateTransactionResponse, error) {
+	b64, err := tx.Base64()
+	if err != nil {
+		return protocol.SimulateTransactionResponse{}, err
+	}
+	sim, err := c.rpc.SimulateTransaction(ctx, protocol.SimulateTransactionRequest{Transaction: b64})
+	if err != nil {
+		return sim, fmt.Errorf("simulate: %w", err)
+	}
+	if sim.Error != "" {
+		return sim, &SimulationError{Message: sim.Error}
+	}
+	return sim, nil
+}
+
+// SimulationError is returned when the RPC simulation fails, e.g. because
+// the contract panicked or returned an error.
+type SimulationError struct{ Message string }
+
+func (e *SimulationError) Error() string { return "simulation failed: " + truncate(e.Message, 600) }
+
+func simReturn(sim protocol.SimulateTransactionResponse) (xdr.ScVal, error) {
+	var v xdr.ScVal
+	if len(sim.Results) == 0 || sim.Results[0].ReturnValueXDR == nil {
+		return v, errors.New("simulation returned no result")
+	}
+	if err := xdr.SafeUnmarshalBase64(*sim.Results[0].ReturnValueXDR, &v); err != nil {
+		return v, fmt.Errorf("decode result: %w", err)
+	}
+	return v, nil
+}
+
+// submit simulates, assembles, signs, sends and waits for a transaction.
+func (c *Client) submit(ctx context.Context, src *keypair.Full, hf xdr.HostFunction) (TxResult, error) {
+	acc, err := c.rpc.LoadAccount(ctx, src.Address())
+	if err != nil {
+		return TxResult{}, fmt.Errorf("load account: %w", err)
+	}
+	op := &txnbuild.InvokeHostFunction{HostFunction: hf, SourceAccount: src.Address()}
+	draft, err := c.buildTx(acc, op, txnbuild.MinBaseFee, false)
+	if err != nil {
+		return TxResult{}, err
+	}
+	sim, err := c.simulate(ctx, draft)
+	if err != nil {
+		return TxResult{}, err
+	}
+	if sim.RestorePreamble != nil {
+		return TxResult{}, errors.New("contract state is archived and needs a restore; not supported")
+	}
+	var data xdr.SorobanTransactionData
+	if err := xdr.SafeUnmarshalBase64(sim.TransactionDataXDR, &data); err != nil {
+		return TxResult{}, fmt.Errorf("decode soroban data: %w", err)
+	}
+	if len(sim.Results) > 0 && sim.Results[0].AuthXDR != nil {
+		for _, a := range *sim.Results[0].AuthXDR {
+			var entry xdr.SorobanAuthorizationEntry
+			if err := xdr.SafeUnmarshalBase64(a, &entry); err != nil {
+				return TxResult{}, fmt.Errorf("decode auth: %w", err)
+			}
+			if entry.Credentials.Type != xdr.SorobanCredentialsTypeSorobanCredentialsSourceAccount {
+				return TxResult{}, errors.New("call needs authorization from an account other than the source")
+			}
+			op.Auth = append(op.Auth, entry)
+		}
+	}
+	// Small safety margin on top of the simulated resource fee.
+	data.ResourceFee += data.ResourceFee / 5
+	op.Ext = xdr.TransactionExt{V: 1, SorobanData: &data}
+	tx, err := c.buildTx(acc, op, txnbuild.MinBaseFee+int64(data.ResourceFee), true)
+	if err != nil {
+		return TxResult{}, err
+	}
+	tx, err = tx.Sign(c.passphrase, src)
+	if err != nil {
+		return TxResult{}, err
+	}
+	b64, err := tx.Base64()
+	if err != nil {
+		return TxResult{}, err
+	}
+	hash, err := tx.HashHex(c.passphrase)
+	if err != nil {
+		return TxResult{}, err
+	}
+	sent, err := c.rpc.SendTransaction(ctx, protocol.SendTransactionRequest{Transaction: b64})
+	if err != nil {
+		return TxResult{Hash: hash}, fmt.Errorf("send: %w", err)
+	}
+	switch sent.Status {
+	case "PENDING", "DUPLICATE":
+	default:
+		return TxResult{Hash: hash}, fmt.Errorf("send: status %s %s", sent.Status, sent.ErrorResultXDR)
+	}
+	pctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	got, err := c.rpc.PollTransactionWithOptions(pctx, hash,
+		rpcclient.NewPollTransactionOptions().WithInitialInterval(time.Second).WithMaxInterval(3*time.Second))
+	if err != nil {
+		return TxResult{Hash: hash}, fmt.Errorf("wait for tx %s: %w", hash, err)
+	}
+	if got.Status != protocol.TransactionStatusSuccess {
+		return TxResult{Hash: hash, Ledger: got.Ledger}, fmt.Errorf("tx %s: %s", hash, got.Status)
+	}
+	res := TxResult{Hash: hash, Ledger: got.Ledger}
+	if v, ok := returnValue(got.ResultMetaXDR); ok {
+		res.Return = v
+	}
+	var tr xdr.TransactionResult
+	if xdr.SafeUnmarshalBase64(got.ResultXDR, &tr) == nil {
+		res.FeeCharged = int64(tr.FeeCharged)
+	}
+	return res, nil
+}
+
+func returnValue(metaB64 string) (xdr.ScVal, bool) {
+	var meta xdr.TransactionMeta
+	if metaB64 == "" || xdr.SafeUnmarshalBase64(metaB64, &meta) != nil {
+		return xdr.ScVal{}, false
+	}
+	switch {
+	case meta.V4 != nil && meta.V4.SorobanMeta != nil && meta.V4.SorobanMeta.ReturnValue != nil:
+		return *meta.V4.SorobanMeta.ReturnValue, true
+	case meta.V3 != nil && meta.V3.SorobanMeta != nil:
+		return meta.V3.SorobanMeta.ReturnValue, true
+	}
+	return xdr.ScVal{}, false
+}
+
+// DecodeKey decodes a 32-byte ed25519 public key given as hex or base64.
+func DecodeKey(s string) ([32]byte, error) {
+	var out [32]byte
+	b, err := decodeHexOrB64(s)
+	if err != nil || len(b) != 32 {
+		return out, errors.New("key must be 32 bytes, hex or base64")
+	}
+	copy(out[:], b)
+	return out, nil
+}
+
+func decodeHexOrB64(s string) ([]byte, error) {
+	if b, err := hex.DecodeString(s); err == nil {
+		return b, nil
+	}
+	return base64.StdEncoding.DecodeString(s)
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}
