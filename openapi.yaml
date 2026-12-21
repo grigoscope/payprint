@@ -1,0 +1,247 @@
+openapi: 3.1.0
+info:
+  title: PayPrint API
+  version: 0.1.0
+  description: |
+    Pay-per-layer remote 3D printing over a Stellar one-way payment channel (testnet only).
+
+    Flow: `POST /jobs` -> `POST /jobs/{id}/channel` -> for each layer `POST /jobs/{id}/pay` -> optional `POST /jobs/{id}/stop`.
+    All amounts are integer **stroops** (1 XLM = 10,000,000 stroops). A payment is a
+    cumulative commitment: the amount paid for layers 1..N, signed with the client's
+    ed25519 commitment key over the exact bytes the contract verifies:
+
+    `ScVal::Map{amount: I128, channel: Address, domain: Symbol("chancmmt"), network: BytesN<32>}` (XDR).
+  license:
+    name: Apache-2.0
+servers:
+  - url: http://localhost:8080
+paths:
+  /health:
+    get:
+      summary: Liveness and server info
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  info:
+                    type: object
+                    properties:
+                      network: { type: string, example: testnet }
+                      recipient: { type: string, description: Printer operator account (G...) }
+                      printer: { type: string, example: simulator }
+                      wasm_hash: { type: string }
+                      explorer: { type: string }
+  /jobs:
+    post:
+      summary: Create a job for a model; returns layers and prices
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          schema: { type: string, maxLength: 128 }
+          description: Repeating a request with the same key returns the first job (200 instead of 201).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model]
+              additionalProperties: false
+              properties:
+                model: { type: string, enum: [cube, vase] }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "200": { description: Replayed (same Idempotency-Key), content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+  /jobs/{id}:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      summary: Job state
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+  /jobs/{id}/channel:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      summary: Open the payment channel for the client's commitment key
+      description: |
+        Deploys a one-way-channel contract on testnet with deposit = full job price.
+        Blocks until the deploy transaction is confirmed (usually 5-15 s).
+        In the demo the server creates and funds the payer account with friendbot (testnet only).
+        Idempotent for the same key; a different key afterwards is 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [commitment_key]
+              additionalProperties: false
+              properties:
+                commitment_key: { type: string, pattern: "^[0-9a-f]{64}$", description: ed25519 public key, hex }
+      responses:
+        "200": { description: Channel open (or already open), content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "202": { description: Another request is opening the channel right now, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+  /jobs/{id}/pay:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      summary: Pay for the next layer with a signed cumulative commitment
+      description: |
+        `amount` must equal `next_amount` (cumulative price through the next layer).
+        Rejected: lower or equal amount (unless it is the exact last accepted payment, which is an idempotent replay),
+        amount above the deposit, amount not on the next layer boundary, signature by another key, for another
+        channel or network, or for another amount.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount, signature]
+              additionalProperties: false
+              properties:
+                amount: { type: integer, format: int64, minimum: 0, description: Cumulative stroops }
+                signature: { type: string, pattern: "^[0-9a-f]{128}$", description: ed25519 signature, hex }
+      responses:
+        "200":
+          description: Accepted (or replay of the last accepted payment)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  replay: { type: boolean }
+                  job: { $ref: "#/components/schemas/Job" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/PaymentError" }
+        "422": { $ref: "#/components/responses/PaymentError" }
+  /jobs/{id}/stop:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      summary: Stop printing (e.g. defect) and close the channel with the latest commitment
+      description: The operator receives what was paid; the rest of the deposit is refunded to the payer by the same close transaction. Idempotent.
+      responses:
+        "202": { description: Closing, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "200": { description: Already closing or closed, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /jobs/{id}/events:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      summary: Server-Sent Events with progress and payments
+      description: |
+        Replays the stored event log (after `Last-Event-ID` or `?after=`), then streams live events.
+        SSE `id` is the event sequence number, `event` is the type, `data` is the Event JSON.
+        Types: job_created, channel_opening, channel_opened, open_failed, payment_accepted, payment_rejected,
+        layer_started, layer_printed, layer_aborted, paused, resumed, recovered, close_start_detected,
+        stopping, close_failed, closed.
+      parameters:
+        - { in: header, name: Last-Event-ID, schema: { type: integer } }
+        - { in: query, name: after, schema: { type: integer } }
+      responses:
+        "200":
+          description: Event stream
+          content:
+            text/event-stream:
+              schema: { $ref: "#/components/schemas/Event" }
+        "404": { $ref: "#/components/responses/Error" }
+components:
+  parameters:
+    id:
+      in: path
+      name: id
+      required: true
+      schema: { type: string }
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    PaymentError:
+      description: Payment rejected; the job is unchanged and included
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - type: object
+                properties:
+                  job: { $ref: "#/components/schemas/Job" }
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: { type: string }
+        code:
+          type: string
+          enum: [bad_request, unknown_model, not_found, conflict, busy, bad_commitment_key, chain_error, bad_amount,
+                 bad_signature_encoding, not_accepting_payments, amount_not_increasing, amount_exceeds_deposit,
+                 wrong_amount, bad_signature, internal]
+    Layer:
+      type: object
+      properties:
+        index: { type: integer }
+        area_mm2: { type: integer }
+        price: { type: integer, format: int64 }
+        cumulative: { type: integer, format: int64, description: Commitment amount that pays through this layer }
+        shape:
+          type: object
+          properties:
+            kind: { type: string, enum: [square, disc, ring] }
+            size_mm: { type: integer }
+            outer_mm: { type: integer }
+            inner_mm: { type: integer }
+            height_mm: { type: integer }
+    Job:
+      type: object
+      properties:
+        id: { type: string }
+        model: { type: string }
+        state: { type: string, enum: [new, opening, ready, printing, paused, closing, closed] }
+        reason: { type: string, enum: [completed, client_stop, payment_timeout, payer_close_start] }
+        layer_count: { type: integer }
+        layers: { type: array, items: { $ref: "#/components/schemas/Layer" } }
+        deposit: { type: integer, format: int64 }
+        commitment_key: { type: string }
+        channel_id: { type: string }
+        funder: { type: string }
+        recipient: { type: string }
+        refund_waiting_period: { type: integer, description: Ledgers }
+        paid_layers: { type: integer }
+        printed_layers: { type: integer }
+        paid: { type: integer, format: int64, description: Latest accepted cumulative amount }
+        remaining: { type: integer, format: int64, description: Deposit minus paid; refunded at close }
+        next_amount: { type: integer, format: int64, description: Amount the next payment must commit to; 0 if none accepted now }
+        last_sig: { type: string }
+        open_tx: { type: string }
+        close_tx: { type: string }
+        close_attempts: { type: integer }
+        close_start_effective_ledger: { type: integer }
+        last_error: { type: string }
+        links:
+          type: object
+          properties:
+            channel: { type: string }
+            open_tx: { type: string }
+            close_tx: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Event:
+      type: object
+      properties:
+        job_id: { type: string }
+        seq: { type: integer }
+        type: { type: string }
+        data: { type: object }
+        at: { type: string, format: date-time }
