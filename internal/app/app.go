@@ -1,0 +1,199 @@
+// Package app wires the PayPrint server together. It is shared by the
+// server binary, the demo CLI and the testnet integration test.
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"github.com/grigoscope/payprint/contracts"
+	"github.com/grigoscope/payprint/internal/api"
+	"github.com/grigoscope/payprint/internal/chain"
+	"github.com/grigoscope/payprint/internal/printer"
+	"github.com/grigoscope/payprint/internal/service"
+	"github.com/grigoscope/payprint/internal/store"
+	"github.com/grigoscope/payprint/internal/testnet"
+	"github.com/grigoscope/payprint/web"
+)
+
+// Config is the server configuration (see .env.example).
+type Config struct {
+	Addr, DB, RPCURL, FriendbotURL, RecipientSecret string
+	LayerTime, PauseAfter, StopAfter, WatchEvery    time.Duration
+	RefundWait                                      uint32
+	DemoEndpoints                                   bool
+}
+
+// Defaults returns the default configuration.
+func Defaults() Config {
+	return Config{
+		Addr: ":8080", DB: "data/payprint.db", RPCURL: chain.TestnetRPCURL, FriendbotURL: chain.TestnetFriendbotURL,
+		LayerTime: 4 * time.Second, PauseAfter: 15 * time.Second, StopAfter: 60 * time.Second, WatchEvery: 5 * time.Second,
+		RefundWait: 120, DemoEndpoints: true,
+	}
+}
+
+// FromEnv overlays PAYPRINT_* environment variables on Defaults.
+func FromEnv() (Config, error) {
+	c := Defaults()
+	str := map[string]*string{
+		"PAYPRINT_ADDR": &c.Addr, "PAYPRINT_DB": &c.DB, "PAYPRINT_RPC_URL": &c.RPCURL,
+		"PAYPRINT_FRIENDBOT_URL": &c.FriendbotURL, "PAYPRINT_RECIPIENT_SECRET": &c.RecipientSecret,
+	}
+	for k, dst := range str {
+		if v := os.Getenv(k); v != "" {
+			*dst = v
+		}
+	}
+	dur := map[string]*time.Duration{
+		"PAYPRINT_LAYER_TIME": &c.LayerTime, "PAYPRINT_PAUSE_AFTER": &c.PauseAfter,
+		"PAYPRINT_STOP_AFTER": &c.StopAfter, "PAYPRINT_WATCH_EVERY": &c.WatchEvery,
+	}
+	for k, dst := range dur {
+		if v := os.Getenv(k); v != "" {
+			d, err := time.ParseDuration(v)
+			if err != nil {
+				return c, fmt.Errorf("%s: %w", k, err)
+			}
+			*dst = d
+		}
+	}
+	if v := os.Getenv("PAYPRINT_REFUND_WAIT_LEDGERS"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 32)
+		if err != nil {
+			return c, fmt.Errorf("PAYPRINT_REFUND_WAIT_LEDGERS: %w", err)
+		}
+		c.RefundWait = uint32(n)
+	}
+	if v := os.Getenv("PAYPRINT_DEMO_ENDPOINTS"); v != "" {
+		c.DemoEndpoints = v == "true"
+	}
+	return c, c.Validate()
+}
+
+// Validate checks invariants.
+func (c Config) Validate() error {
+	if c.PauseAfter <= 0 || c.PauseAfter >= c.StopAfter {
+		return errors.New("PAUSE_AFTER must be positive and shorter than STOP_AFTER")
+	}
+	if c.LayerTime <= 0 || c.WatchEvery <= 0 {
+		return errors.New("LAYER_TIME and WATCH_EVERY must be positive")
+	}
+	return nil
+}
+
+// App is a running PayPrint instance (without the HTTP listener).
+type App struct {
+	Handler *api.Server
+	Service *service.Service
+	Backend *testnet.Backend
+	Store   *store.Store
+	Chain   *chain.Client
+	stop    context.CancelFunc
+	done    chan struct{}
+}
+
+// New opens the database, prepares testnet, recovers jobs and starts the
+// close_start watcher.
+func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(cfg.DB), 0o755); err != nil {
+		return nil, err
+	}
+	st, err := store.Open(cfg.DB)
+	if err != nil {
+		return nil, err
+	}
+	c, err := chain.New(chain.Config{RPCURL: cfg.RPCURL, FriendbotURL: cfg.FriendbotURL})
+	if err != nil {
+		st.Close()
+		return nil, err
+	}
+	initCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	backend, err := testnet.NewBackend(initCtx, c, st, testnet.Config{
+		RecipientSecret: cfg.RecipientSecret, RefundWaitingPeriod: cfg.RefundWait, Wasm: contracts.ChannelWasm,
+	}, log)
+	cancel()
+	if err != nil {
+		st.Close()
+		return nil, fmt.Errorf("testnet backend: %w", err)
+	}
+	svc := service.New(st, backend, &printer.Simulator{LayerTime: cfg.LayerTime},
+		service.Config{PauseAfter: cfg.PauseAfter, StopAfter: cfg.StopAfter, CloseRetry: 2 * time.Second}, log)
+	if err := svc.Start(ctx); err != nil {
+		st.Close()
+		return nil, err
+	}
+	h := api.New(svc, api.Info{
+		Network: "testnet", Recipient: backend.Recipient(), Printer: "simulator",
+		WasmHash: backend.WasmHash(), Explorer: "https://stellar.expert/explorer/testnet",
+	}, web.Static(), log)
+	if cfg.DemoEndpoints {
+		h.EnableDemo(demoPayer{st: st, svc: svc, b: backend})
+	}
+	wctx, stop := context.WithCancel(context.Background())
+	a := &App{Handler: h, Service: svc, Backend: backend, Store: st, Chain: c, stop: stop, done: make(chan struct{})}
+	go func() {
+		defer close(a.done)
+		testnet.NewWatcher(c, st, svc, cfg.WatchEvery, log).Run(wctx)
+	}()
+	log.Info("testnet ready", "operator", backend.Recipient(), "wasm", backend.WasmHash(), "rpc", cfg.RPCURL)
+	return a, nil
+}
+
+// Close stops background work and closes the database.
+func (a *App) Close() {
+	a.stop()
+	<-a.done
+	a.Service.Shutdown()
+	a.Store.Close()
+}
+
+// Serve runs an HTTP server on addr until ctx is done.
+func (a *App) Serve(ctx context.Context, addr string, log *slog.Logger) error {
+	srv := &http.Server{Addr: addr, Handler: a.Handler, ReadHeaderTimeout: 10 * time.Second}
+	errc := make(chan error, 1)
+	go func() { errc <- srv.ListenAndServe() }()
+	log.Info("listening", "addr", addr)
+	select {
+	case <-ctx.Done():
+	case err := <-errc:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return srv.Shutdown(sctx)
+}
+
+// demoPayer lets the server act as the payer (testnet demo only).
+type demoPayer struct {
+	st  *store.Store
+	svc *service.Service
+	b   *testnet.Backend
+}
+
+func (d demoPayer) PayerCloseStart(ctx context.Context, jobID string) (string, error) {
+	j, err := d.svc.Get(ctx, jobID)
+	if err != nil {
+		return "", err
+	}
+	if j.ChannelID == "" {
+		return "", errors.New("job has no channel")
+	}
+	secret, err := d.st.FunderSecret(ctx, jobID)
+	if err != nil {
+		return "", err
+	}
+	return d.b.PayerCloseStart(ctx, j.ChannelID, secret)
+}

@@ -54,6 +54,29 @@ func New(svc *service.Service, info Info, static fs.FS, log *slog.Logger) *Serve
 	return s
 }
 
+// DemoPayer lets the server act as the payer on testnet (demo only).
+type DemoPayer interface {
+	PayerCloseStart(ctx context.Context, jobID string) (tx string, err error)
+}
+
+// EnableDemo registers demo-only endpoints that act as the payer.
+func (s *Server) EnableDemo(d DemoPayer) {
+	s.mux.HandleFunc("POST /demo/jobs/{id}/payer-close-start", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+		defer cancel()
+		tx, err := d.PayerCloseStart(ctx, r.PathValue("id"))
+		if err != nil {
+			if errors.Is(err, service.ErrNotFound) {
+				s.fail(w, err)
+				return
+			}
+			writeErr(w, http.StatusBadGateway, "chain_error", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"tx": tx})
+	})
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.ServeHTTP(w, r) }
 
 // JobView is the public representation of a job.

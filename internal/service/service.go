@@ -592,3 +592,64 @@ func newID() string {
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }
+
+// --- payer-side close ------------------------------------------------------
+
+// WatchedChannels returns the channels whose events must be watched: every
+// opened channel that is not closed yet.
+func (s *Service) WatchedChannels(ctx context.Context) ([]string, error) {
+	jobs, err := s.store.ActiveJobs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, j := range jobs {
+		if j.ChannelID != "" {
+			out = append(out, j.ChannelID)
+		}
+	}
+	return out, nil
+}
+
+// OnPayerCloseStart reacts to the payer calling close_start on a channel.
+// The operator must close with the latest commitment before effectiveLedger,
+// or the payer can refund everything, including what was already paid.
+// So printing stops and the close starts immediately.
+func (s *Service) OnPayerCloseStart(ctx context.Context, channelID string, ledger, effectiveLedger uint32, tx string) error {
+	jobs, err := s.store.ActiveJobs(ctx)
+	if err != nil {
+		return err
+	}
+	for _, j := range jobs {
+		if j.ChannelID != channelID {
+			continue
+		}
+		startClose := false
+		_, err := s.update(ctx, j.ID, func(j *job.Job) ([]store.Event, error) {
+			if j.CloseStartSeen == effectiveLedger {
+				return nil, nil // already handled
+			}
+			j.CloseStartSeen = effectiveLedger
+			events := []store.Event{ev("close_start_detected", map[string]any{
+				"ledger": ledger, "effective_at_ledger": effectiveLedger, "ledgers_left": int64(effectiveLedger) - int64(ledger), "tx": tx,
+			})}
+			switch j.State {
+			case job.StateReady, job.StatePrinting, job.StatePaused:
+				startClose = true
+				events = append(events, s.beginClose(j, job.ReasonPayerClose)...)
+			case job.StateClosing:
+				startClose = true // make sure a closer is running
+			}
+			return events, nil
+		})
+		if err != nil {
+			return err
+		}
+		s.log.Warn("payer started closing the channel", "job", j.ID, "channel", channelID, "effective_at_ledger", effectiveLedger)
+		if startClose {
+			s.cancelPrint(j.ID)
+			s.startCloser(j.ID)
+		}
+	}
+	return nil
+}
