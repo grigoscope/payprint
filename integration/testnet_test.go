@@ -6,6 +6,8 @@ package integration
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"io"
 	"log/slog"
 	"net/http/httptest"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/grigoscope/payprint/internal/app"
 	"github.com/grigoscope/payprint/internal/demo"
+	"github.com/grigoscope/payprint/internal/job"
 )
 
 func config(t *testing.T, db string) app.Config {
@@ -137,4 +140,54 @@ type testWriter struct{ t *testing.T }
 func (w testWriter) Write(p []byte) (int, error) {
 	w.t.Log(string(p[:max(0, len(p)-1)]))
 	return len(p), nil
+}
+
+// TestTestnetRecoverInterruptedOpen: the channel deploy lands on testnet but
+// the server dies before recording it. After restart the job must pick up
+// that channel instead of leaving the deposit stranded.
+func TestTestnetRecoverInterruptedOpen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+	cfg := config(t, filepath.Join(t.TempDir(), "it.db"))
+	a, ts := start(t, ctx, cfg)
+	c := demo.NewClient(ts.URL, testWriter{t})
+
+	j, err := c.Create(ctx, "cube")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := a.Store.GetJob(ctx, j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	var key [32]byte
+	copy(key[:], pub)
+	stored.State, stored.CommitmentKey = job.StateOpening, pub
+	if _, err := a.Store.SaveJob(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	// Deploy directly through the backend, as OpenChannel would, and "crash"
+	// before the service records the result.
+	res, err := a.Backend.Open(ctx, j.ID, key, stored.Total())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts.Close()
+	a.Close()
+
+	a, ts = start(t, ctx, cfg)
+	defer func() { ts.Close(); a.Close() }()
+	c.Base = ts.URL
+	got, err := c.Get(ctx, j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "ready" || got.ChannelID != res.ChannelID {
+		t.Fatalf("not recovered: state %s channel %s, deployed %s", got.State, got.ChannelID, res.ChannelID)
+	}
+	t.Logf("recovered channel %s (deploy tx %s)", res.ChannelID, res.TxHash)
+	if _, err := c.Stop(ctx, j.ID); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -427,3 +427,106 @@ func types(events []store.Event) []string {
 	}
 	return out
 }
+
+// putOpening simulates a crash during OpenChannel: the job is stored in
+// state opening with the client's key, and the server goes down.
+func (e *env) putOpening() string {
+	e.t.Helper()
+	ctx := context.Background()
+	j, _, err := e.svc.CreateJob(ctx, "cube", "")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	j.State = job.StateOpening
+	j.CommitmentKey = e.pub
+	if _, err := e.st.SaveJob(ctx, j); err != nil {
+		e.t.Fatal(err)
+	}
+	e.stop()
+	return j.ID
+}
+
+func TestRecoveryOfInterruptedOpenThatLanded(t *testing.T) {
+	e := newEnv(t)
+	id := e.putOpening()
+	channel, _ := chain.EncodeContractID([32]byte{7})
+	e.fake.Register(channel, e.key())
+	e.fake.Recover = map[string]service.OpenResult{id: {ChannelID: channel, Funder: "GF", Recipient: "GR", RefundWaitingPeriod: 120}}
+	e.start()
+	j := e.get(id)
+	if j.State != job.StateReady || j.ChannelID != channel {
+		t.Fatalf("not recovered: %s %s", j.State, j.ChannelID)
+	}
+	e.payNext(j)
+	e.waitFor(id, "printed after recovered open", func(j *job.Job) bool { return j.PrintedLayers == 1 })
+}
+
+func TestRecoveryOfInterruptedOpenThatDidNotLand(t *testing.T) {
+	e := newEnv(t)
+	id := e.putOpening()
+	e.start()
+	j := e.get(id)
+	if j.State != job.StateNew || j.LastError == "" {
+		t.Fatalf("state %s err %q", j.State, j.LastError)
+	}
+	if _, err := e.svc.OpenChannel(context.Background(), id, e.key()); err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+}
+
+func TestConcurrentOpenDeploysOnce(t *testing.T) {
+	e := newEnv(t)
+	e.fake.OpenDelay = 100 * time.Millisecond
+	j, _, _ := e.svc.CreateJob(context.Background(), "cube", "")
+	type res struct {
+		j   *job.Job
+		err error
+	}
+	out := make(chan res, 2)
+	for range 2 {
+		go func() {
+			got, err := e.svc.OpenChannel(context.Background(), j.ID, e.key())
+			out <- res{got, err}
+		}()
+	}
+	states := map[job.State]int{}
+	for range 2 {
+		r := <-out
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		states[r.j.State]++
+	}
+	if states[job.StateReady] != 1 || states[job.StateOpening] != 1 {
+		t.Fatalf("states %v", states)
+	}
+	e.waitFor(j.ID, "ready", func(j *job.Job) bool { return j.State == job.StateReady })
+}
+
+func TestConcurrentPaymentsAcceptOnlyOne(t *testing.T) {
+	e := newEnv(t)
+	j := e.openJob()
+	amount := j.Cumulative(1)
+	sig := e.sign(j, amount)
+	errs := make(chan error, 10)
+	replays := make(chan bool, 10)
+	for range 10 {
+		go func() {
+			_, replay, err := e.svc.Pay(context.Background(), j.ID, amount, sig)
+			errs <- err
+			replays <- replay
+		}()
+	}
+	fresh := 0
+	for range 10 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+		if !<-replays {
+			fresh++
+		}
+	}
+	if fresh != 1 || e.get(j.ID).PaidLayers != 1 {
+		t.Fatalf("fresh %d paid %d", fresh, e.get(j.ID).PaidLayers)
+	}
+}

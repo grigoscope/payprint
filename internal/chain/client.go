@@ -150,6 +150,21 @@ type ChannelParams struct {
 	To                  string // G... recipient
 	Amount              int64  // initial deposit, stroops
 	RefundWaitingPeriod uint32 // ledgers
+	// Salt fixes the contract address (see ChannelID). Zero means random.
+	Salt [32]byte
+}
+
+// ChannelID returns the address a channel deployed by deployer with salt
+// will get, before deploying it.
+func (c *Client) ChannelID(deployer string, salt [32]byte) (string, error) {
+	addr, err := AccountAddress(deployer)
+	if err != nil {
+		return "", err
+	}
+	return c.contractID(xdr.ContractIdPreimage{
+		Type:        xdr.ContractIdPreimageTypeContractIdPreimageFromAddress,
+		FromAddress: &xdr.ContractIdPreimageFromAddress{Address: addr, Salt: xdr.Uint256(salt)},
+	})
 }
 
 // DeployChannel deploys a new channel contract with the funder as deployer.
@@ -174,9 +189,11 @@ func (c *Client) DeployChannel(ctx context.Context, funder *keypair.Full, p Chan
 	if err != nil {
 		return "", TxResult{}, err
 	}
-	var salt xdr.Uint256
-	if _, err := rand.Read(salt[:]); err != nil {
-		return "", TxResult{}, err
+	salt := xdr.Uint256(p.Salt)
+	if p.Salt == ([32]byte{}) {
+		if _, err := rand.Read(salt[:]); err != nil {
+			return "", TxResult{}, err
+		}
 	}
 	preimage := xdr.ContractIdPreimage{
 		Type:        xdr.ContractIdPreimageTypeContractIdPreimageFromAddress,

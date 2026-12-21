@@ -30,6 +30,12 @@ type Channels interface {
 	VerifyCommitment(pub []byte, channelID string, amount int64, sig []byte) error
 }
 
+// OpenRecoverer is implemented by backends that can tell, after a crash
+// during Open, whether the channel was deployed anyway.
+type OpenRecoverer interface {
+	RecoverOpen(ctx context.Context, jobID string) (OpenResult, bool, error)
+}
+
 // OpenResult describes a newly opened channel.
 type OpenResult struct {
 	ChannelID           string
@@ -112,11 +118,7 @@ func (s *Service) Start(ctx context.Context) error {
 	for _, j := range jobs {
 		switch j.State {
 		case job.StateOpening:
-			if _, err := s.update(ctx, j.ID, func(j *job.Job) ([]store.Event, error) {
-				j.State = job.StateNew
-				j.LastError = "server restarted while opening the channel; open again"
-				return []store.Event{ev("open_failed", map[string]any{"error": j.LastError})}, nil
-			}); err != nil {
+			if err := s.recoverOpening(ctx, j.ID); err != nil {
 				return err
 			}
 		case job.StateReady, job.StatePrinting, job.StatePaused:
@@ -137,6 +139,52 @@ func (s *Service) Start(ctx context.Context) error {
 		s.log.Info("recovered job", "job", j.ID, "state", j.State)
 	}
 	return nil
+}
+
+// recoverOpening resolves a job that was opening when the server stopped:
+// if the deploy landed, the job continues with that channel; otherwise it
+// goes back to new so the client can open again.
+func (s *Service) recoverOpening(ctx context.Context, id string) error {
+	if r, ok := s.channels.(OpenRecoverer); ok {
+		res, found, err := r.RecoverOpen(ctx, id)
+		if err != nil {
+			return fmt.Errorf("recover channel open for job %s: %w", id, err)
+		}
+		if found {
+			if err := s.finishOpen(ctx, id, res, true); err != nil {
+				return err
+			}
+			s.startRunner(id)
+			return nil
+		}
+	}
+	_, err := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
+		j.State = job.StateNew
+		j.LastError = "server restarted while opening the channel; the deploy did not land, open again"
+		return []store.Event{ev("open_failed", map[string]any{"error": j.LastError})}, nil
+	})
+	return err
+}
+
+// finishOpen records an opened channel on the job.
+func (s *Service) finishOpen(ctx context.Context, id string, res OpenResult, recovered bool) error {
+	if res.FunderSecret != "" {
+		if err := s.store.SetFunderSecret(ctx, id, res.FunderSecret); err != nil {
+			return err
+		}
+	}
+	_, err := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
+		j.State = job.StateReady
+		j.ChannelID, j.Funder, j.Recipient = res.ChannelID, res.Funder, res.Recipient
+		j.OpenTx, j.OpenLedger, j.RefundWaitingPeriod = res.TxHash, res.Ledger, res.RefundWaitingPeriod
+		j.WaitingSince = s.now()
+		j.LastError = ""
+		return []store.Event{ev("channel_opened", map[string]any{
+			"channel_id": res.ChannelID, "tx": res.TxHash, "deposit": j.Total(), "recovered": recovered,
+			"funder": res.Funder, "recipient": res.Recipient, "refund_waiting_period": res.RefundWaitingPeriod,
+		})}, nil
+	})
+	return err
 }
 
 // Shutdown stops runners and closers and waits for them.
@@ -202,21 +250,10 @@ func (s *Service) OpenChannel(ctx context.Context, id string, key [32]byte) (*jo
 		})
 		return nil, errors.Join(fmt.Errorf("open channel: %w", openErr), err)
 	}
-	if res.FunderSecret != "" {
-		if err := s.store.SetFunderSecret(context.WithoutCancel(ctx), id, res.FunderSecret); err != nil {
-			return nil, err
-		}
+	if err := s.finishOpen(context.WithoutCancel(ctx), id, res, false); err != nil {
+		return nil, err
 	}
-	j, err = s.update(context.WithoutCancel(ctx), id, func(j *job.Job) ([]store.Event, error) {
-		j.State = job.StateReady
-		j.ChannelID, j.Funder, j.Recipient = res.ChannelID, res.Funder, res.Recipient
-		j.OpenTx, j.OpenLedger, j.RefundWaitingPeriod = res.TxHash, res.Ledger, res.RefundWaitingPeriod
-		j.WaitingSince = s.now()
-		return []store.Event{ev("channel_opened", map[string]any{
-			"channel_id": res.ChannelID, "tx": res.TxHash, "deposit": j.Total(),
-			"funder": res.Funder, "recipient": res.Recipient, "refund_waiting_period": res.RefundWaitingPeriod,
-		})}, nil
-	})
+	j, err = s.store.GetJob(context.WithoutCancel(ctx), id)
 	if err != nil {
 		return nil, err
 	}
