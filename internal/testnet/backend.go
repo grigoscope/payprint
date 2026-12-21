@@ -4,7 +4,9 @@ package testnet
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -120,12 +122,27 @@ func (b *Backend) Client() *chain.Client { return b.c }
 // wallet and only sends the channel id; see README.
 func (b *Backend) Open(ctx context.Context, jobID string, key [32]byte, deposit int64) (service.OpenResult, error) {
 	funder := keypair.MustRandom()
+	var salt [32]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return service.OpenResult{}, err
+	}
+	predicted, err := b.c.ChannelID(funder.Address(), salt)
+	if err != nil {
+		return service.OpenResult{}, err
+	}
+	// Persist the would-be channel before anything touches the chain, so a
+	// crash mid-deploy can be recovered (see RecoverOpen) instead of leaving
+	// a funded channel nobody knows about.
+	pending, _ := json.Marshal(pendingOpen{FunderSecret: funder.Seed(), ChannelID: predicted, Deposit: deposit})
+	if err := b.st.SetKV(ctx, kvPendingOpen+jobID, string(pending)); err != nil {
+		return service.OpenResult{}, err
+	}
 	if err := b.c.Fund(ctx, funder.Address()); err != nil {
 		return service.OpenResult{}, fmt.Errorf("fund demo payer: %w", err)
 	}
 	id, res, err := b.c.DeployChannel(ctx, funder, chain.ChannelParams{
 		WasmHash: b.wasmHash, Token: b.token, From: funder.Address(), CommitmentKey: key,
-		To: b.recipient.Address(), Amount: deposit, RefundWaitingPeriod: b.refundWait,
+		To: b.recipient.Address(), Amount: deposit, RefundWaitingPeriod: b.refundWait, Salt: salt,
 	})
 	if err != nil {
 		return service.OpenResult{}, fmt.Errorf("deploy channel: %w", err)
@@ -135,6 +152,49 @@ func (b *Backend) Open(ctx context.Context, jobID string, key [32]byte, deposit 
 		ChannelID: id, Funder: funder.Address(), Recipient: b.recipient.Address(), TxHash: res.Hash,
 		Ledger: res.Ledger, RefundWaitingPeriod: b.refundWait, FunderSecret: funder.Seed(),
 	}, nil
+}
+
+const kvPendingOpen = "pending_open:"
+
+type pendingOpen struct {
+	FunderSecret string `json:"funder_secret"`
+	ChannelID    string `json:"channel_id"`
+	Deposit      int64  `json:"deposit"`
+}
+
+// RecoverOpen implements service.OpenRecoverer: after a crash during Open,
+// it checks whether the channel was deployed and funded anyway.
+func (b *Backend) RecoverOpen(ctx context.Context, jobID string) (service.OpenResult, bool, error) {
+	raw, err := b.st.GetKV(ctx, kvPendingOpen+jobID)
+	if errors.Is(err, store.ErrNotFound) {
+		return service.OpenResult{}, false, nil
+	}
+	if err != nil {
+		return service.OpenResult{}, false, err
+	}
+	var p pendingOpen
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return service.OpenResult{}, false, err
+	}
+	funder, err := keypair.ParseFull(p.FunderSecret)
+	if err != nil {
+		return service.OpenResult{}, false, err
+	}
+	bal, err := b.c.ReadI128(ctx, b.recipient.Address(), p.ChannelID, "balance")
+	if err != nil {
+		var se *chain.SimulationError
+		if errors.As(err, &se) {
+			return service.OpenResult{}, false, nil // never deployed
+		}
+		return service.OpenResult{}, false, err // RPC trouble: try again later
+	}
+	if bal != p.Deposit {
+		return service.OpenResult{}, false, fmt.Errorf("recovered channel %s holds %d, expected %d", p.ChannelID, bal, p.Deposit)
+	}
+	return service.OpenResult{
+		ChannelID: p.ChannelID, Funder: funder.Address(), Recipient: b.recipient.Address(),
+		RefundWaitingPeriod: b.refundWait, FunderSecret: p.FunderSecret,
+	}, true, nil
 }
 
 // Close implements service.Channels. Re-closing with the same commitment is

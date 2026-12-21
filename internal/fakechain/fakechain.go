@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/grigoscope/payprint/internal/chain"
 	"github.com/grigoscope/payprint/internal/service"
@@ -25,7 +26,11 @@ type Chain struct {
 	FailCloses int
 	// FailOpen makes Open fail.
 	FailOpen error
-	keys     map[string][32]byte
+	// OpenDelay makes Open slow (to test concurrent requests).
+	OpenDelay time.Duration
+	// Recover is returned by RecoverOpen for a job id.
+	Recover map[string]service.OpenResult
+	keys    map[string][32]byte
 }
 
 // Close is one recorded close call.
@@ -41,6 +46,7 @@ func New() *Chain {
 
 // Open implements service.Channels.
 func (c *Chain) Open(_ context.Context, jobID string, key [32]byte, deposit int64) (service.OpenResult, error) {
+	time.Sleep(c.OpenDelay)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.FailOpen != nil {
@@ -55,6 +61,21 @@ func (c *Chain) Open(_ context.Context, jobID string, key [32]byte, deposit int6
 	c.keys[id] = key
 	return service.OpenResult{ChannelID: id, Funder: "GFAKEFUNDER", Recipient: "GFAKERECIPIENT",
 		TxHash: hex.EncodeToString(h[:]), Ledger: 100, RefundWaitingPeriod: 120}, nil
+}
+
+// RecoverOpen implements service.OpenRecoverer.
+func (c *Chain) RecoverOpen(_ context.Context, jobID string) (service.OpenResult, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r, ok := c.Recover[jobID]
+	return r, ok, nil
+}
+
+// Register makes the fake know a channel and its commitment key.
+func (c *Chain) Register(channelID string, key [32]byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.keys[channelID] = key
 }
 
 // Close implements service.Channels.
