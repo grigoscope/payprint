@@ -1,0 +1,594 @@
+// Package service runs print jobs: it opens channels, accepts per-layer
+// payments, drives the printer only for paid layers, pauses and stops on
+// missing payments, and closes the channel with the latest commitment.
+package service
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/grigoscope/payprint/internal/job"
+	"github.com/grigoscope/payprint/internal/printer"
+	"github.com/grigoscope/payprint/internal/store"
+)
+
+// Channels is the payment-channel backend (Stellar testnet in production,
+// a fake in unit tests).
+type Channels interface {
+	// Open deploys a channel funded with deposit for the given commitment key.
+	Open(ctx context.Context, jobID string, commitmentKey [32]byte, deposit int64) (OpenResult, error)
+	// Close closes the channel with the latest commitment (cumulative amount).
+	Close(ctx context.Context, channelID string, amount int64, sig []byte) (CloseResult, error)
+	// VerifyCommitment checks sig exactly like the contract does.
+	VerifyCommitment(pub []byte, channelID string, amount int64, sig []byte) error
+}
+
+// OpenResult describes a newly opened channel.
+type OpenResult struct {
+	ChannelID           string
+	Funder              string
+	Recipient           string
+	TxHash              string
+	Ledger              uint32
+	RefundWaitingPeriod uint32
+	// FunderSecret is set only by the demo funder (server-managed testnet
+	// payer). It is stored for the demo and never exposed or logged.
+	FunderSecret string
+}
+
+// CloseResult describes a successful close.
+type CloseResult struct {
+	TxHash string
+	Ledger uint32
+}
+
+// Config tunes timing.
+type Config struct {
+	PauseAfter time.Duration // no payment for this long: pause
+	StopAfter  time.Duration // no payment for this long: stop and close
+	CloseRetry time.Duration // first retry delay for a failed close (doubles, capped at 30s)
+}
+
+// Errors returned to API callers.
+var (
+	ErrNotFound = store.ErrNotFound
+	ErrConflict = errors.New("conflict")
+	ErrBusy     = errors.New("operation in progress")
+)
+
+// Service owns all job state transitions.
+type Service struct {
+	store    *store.Store
+	channels Channels
+	printer  printer.Printer
+	cfg      Config
+	log      *slog.Logger
+	now      func() time.Time
+	bus      *bus
+
+	mu      sync.Mutex // serializes every load-modify-save of a job
+	runners map[string]*runner
+	closers map[string]bool
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+type runner struct {
+	wake        chan struct{}
+	mu          sync.Mutex
+	cancelPrint context.CancelFunc
+}
+
+// New builds a Service. Call Start to recover jobs and Shutdown to stop.
+func New(st *store.Store, ch Channels, pr printer.Printer, cfg Config, log *slog.Logger) *Service {
+	if cfg.CloseRetry <= 0 {
+		cfg.CloseRetry = time.Second
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Service{
+		store: st, channels: ch, printer: pr, cfg: cfg, log: log,
+		now: func() time.Time { return time.Now().UTC() },
+		bus: newBus(), runners: map[string]*runner{}, closers: map[string]bool{},
+		ctx: ctx, cancel: cancel,
+	}
+}
+
+// Start recovers unfinished jobs from the store: printing resumes, pending
+// closes are retried, interrupted channel opens are reset.
+func (s *Service) Start(ctx context.Context) error {
+	jobs, err := s.store.ActiveJobs(ctx)
+	if err != nil {
+		return err
+	}
+	for _, j := range jobs {
+		switch j.State {
+		case job.StateOpening:
+			if _, err := s.update(ctx, j.ID, func(j *job.Job) ([]store.Event, error) {
+				j.State = job.StateNew
+				j.LastError = "server restarted while opening the channel; open again"
+				return []store.Event{ev("open_failed", map[string]any{"error": j.LastError})}, nil
+			}); err != nil {
+				return err
+			}
+		case job.StateReady, job.StatePrinting, job.StatePaused:
+			// Downtime is the operator's fault, not the payer's: restart the
+			// payment clock.
+			if _, err := s.update(ctx, j.ID, func(j *job.Job) ([]store.Event, error) {
+				if !j.WaitingSince.IsZero() {
+					j.WaitingSince = s.now()
+				}
+				return []store.Event{ev("recovered", map[string]any{"state": j.State, "paid_layers": j.PaidLayers, "printed_layers": j.PrintedLayers})}, nil
+			}); err != nil {
+				return err
+			}
+			s.startRunner(j.ID)
+		case job.StateClosing:
+			s.startCloser(j.ID)
+		}
+		s.log.Info("recovered job", "job", j.ID, "state", j.State)
+	}
+	return nil
+}
+
+// Shutdown stops runners and closers and waits for them.
+func (s *Service) Shutdown() {
+	s.cancel()
+	s.wg.Wait()
+}
+
+// CreateJob prices a model and stores a new job. A repeated idemKey returns
+// the job created the first time.
+func (s *Service) CreateJob(ctx context.Context, model, idemKey string) (*job.Job, bool, error) {
+	j, err := job.New(newID(), model, s.now())
+	if err != nil {
+		return nil, false, err
+	}
+	e := ev("job_created", map[string]any{"model": model, "layers": j.LayerCount(), "total": j.Total()})
+	e.At = s.now()
+	return s.store.CreateJob(ctx, j, idemKey, e)
+}
+
+// Get returns a job.
+func (s *Service) Get(ctx context.Context, id string) (*job.Job, error) {
+	return s.store.GetJob(ctx, id)
+}
+
+// Events returns stored events after seq.
+func (s *Service) Events(ctx context.Context, id string, after int64) ([]store.Event, error) {
+	return s.store.Events(ctx, id, after)
+}
+
+// Subscribe streams live events of a job.
+func (s *Service) Subscribe(id string) (<-chan store.Event, func()) { return s.bus.subscribe(id) }
+
+// OpenChannel opens the payment channel for a job. It is idempotent for the
+// same commitment key; a different key after opening is a conflict.
+func (s *Service) OpenChannel(ctx context.Context, id string, key [32]byte) (*job.Job, error) {
+	proceed := false
+	j, err := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
+		switch {
+		case j.State == job.StateNew:
+			j.State = job.StateOpening
+			j.CommitmentKey = key[:]
+			j.LastError = ""
+			proceed = true
+			return []store.Event{ev("channel_opening", map[string]any{"commitment_key": hex.EncodeToString(key[:]), "deposit": j.Total()})}, nil
+		case hex.EncodeToString(j.CommitmentKey) != hex.EncodeToString(key[:]):
+			return nil, fmt.Errorf("%w: job already has a different commitment key", ErrConflict)
+		default:
+			return nil, nil // same key: opening or open already, return as is
+		}
+	})
+	if err != nil || !proceed {
+		return j, err
+	}
+
+	res, openErr := s.channels.Open(ctx, id, key, j.Total())
+	if openErr != nil {
+		s.log.Warn("channel open failed", "job", id, "err", openErr)
+		_, err := s.update(context.WithoutCancel(ctx), id, func(j *job.Job) ([]store.Event, error) {
+			j.State = job.StateNew
+			j.LastError = openErr.Error()
+			return []store.Event{ev("open_failed", map[string]any{"error": openErr.Error()})}, nil
+		})
+		return nil, errors.Join(fmt.Errorf("open channel: %w", openErr), err)
+	}
+	if res.FunderSecret != "" {
+		if err := s.store.SetFunderSecret(context.WithoutCancel(ctx), id, res.FunderSecret); err != nil {
+			return nil, err
+		}
+	}
+	j, err = s.update(context.WithoutCancel(ctx), id, func(j *job.Job) ([]store.Event, error) {
+		j.State = job.StateReady
+		j.ChannelID, j.Funder, j.Recipient = res.ChannelID, res.Funder, res.Recipient
+		j.OpenTx, j.OpenLedger, j.RefundWaitingPeriod = res.TxHash, res.Ledger, res.RefundWaitingPeriod
+		j.WaitingSince = s.now()
+		return []store.Event{ev("channel_opened", map[string]any{
+			"channel_id": res.ChannelID, "tx": res.TxHash, "deposit": j.Total(),
+			"funder": res.Funder, "recipient": res.Recipient, "refund_waiting_period": res.RefundWaitingPeriod,
+		})}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.log.Info("channel opened", "job", id, "channel", res.ChannelID, "tx", res.TxHash)
+	s.startRunner(id)
+	return j, nil
+}
+
+// PaymentError wraps a rejected payment with the rule it broke.
+type PaymentError struct{ Err error }
+
+func (e *PaymentError) Error() string { return e.Err.Error() }
+func (e *PaymentError) Unwrap() error { return e.Err }
+
+// Pay applies a signed cumulative commitment for the next layer. Replaying
+// the last accepted payment returns replay=true and changes nothing.
+func (s *Service) Pay(ctx context.Context, id string, amount int64, sig []byte) (*job.Job, bool, error) {
+	var replay bool
+	var rejected error
+	j, err := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
+		r, err := j.CheckPayment(amount, sig, s.channels.VerifyCommitment)
+		if err != nil {
+			rejected = err
+			// Record the rejection for the UI and audit, but change nothing else.
+			return []store.Event{ev("payment_rejected", map[string]any{"amount": amount, "error": err.Error()})}, nil
+		}
+		if r {
+			replay = true
+			return nil, nil
+		}
+		wasPaused := j.State == job.StatePaused
+		j.ApplyPayment(amount, sig, s.now())
+		j.WaitingSince = time.Time{}
+		events := []store.Event{ev("payment_accepted", map[string]any{
+			"layer": j.PaidLayers, "amount": amount, "price": j.Layers[j.PaidLayers-1].Price,
+			"refund_if_stopped": j.Refund(), "sig": hex.EncodeToString(sig),
+		})}
+		if wasPaused {
+			events = append(events, ev("resumed", map[string]any{"layer": j.PaidLayers}))
+		}
+		return events, nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if rejected != nil {
+		return j, false, &PaymentError{Err: rejected}
+	}
+	if !replay {
+		s.wakeRunner(id)
+	}
+	return j, replay, nil
+}
+
+// Stop ends printing (e.g. a defect) and closes the channel with the latest
+// commitment. Stopping a stopped job returns it unchanged.
+func (s *Service) Stop(ctx context.Context, id string) (*job.Job, error) {
+	startClose := false
+	j, err := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
+		switch j.State {
+		case job.StateClosing, job.StateClosed:
+			return nil, nil
+		case job.StateOpening:
+			return nil, fmt.Errorf("%w: channel is being opened", ErrBusy)
+		case job.StateNew:
+			j.State, j.Reason = job.StateClosed, job.ReasonClientStop
+			return []store.Event{ev("closed", map[string]any{"reason": j.Reason, "paid": int64(0), "refund": int64(0), "note": "no channel was opened"})}, nil
+		}
+		startClose = true
+		return s.beginClose(j, job.ReasonClientStop), nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if startClose {
+		s.cancelPrint(id)
+		s.startCloser(id)
+	}
+	return j, nil
+}
+
+// beginClose moves a job to closing. Caller holds s.mu via update.
+func (s *Service) beginClose(j *job.Job, reason job.StopReason) []store.Event {
+	j.State, j.Reason = job.StateClosing, reason
+	j.WaitingSince = time.Time{}
+	return []store.Event{ev("stopping", map[string]any{
+		"reason": reason, "paid_layers": j.PaidLayers, "printed_layers": j.PrintedLayers,
+		"paid": j.LastAmount, "refund": j.Refund(),
+	})}
+}
+
+// update is the only way job state changes: lock, load, mutate, save events
+// atomically, then publish. fn returning (nil, nil) saves nothing.
+func (s *Service) update(ctx context.Context, id string, fn func(j *job.Job) ([]store.Event, error)) (*job.Job, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, err := s.store.GetJob(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	before, _ := json.Marshal(j)
+	events, err := fn(j)
+	if err != nil {
+		return j, err
+	}
+	after, _ := json.Marshal(j)
+	if len(events) == 0 && string(before) == string(after) {
+		return j, nil
+	}
+	now := s.now()
+	j.UpdatedAt = now
+	for i := range events {
+		events[i].At = now
+	}
+	stored, err := s.store.SaveJob(ctx, j, events...)
+	if err != nil {
+		return nil, err
+	}
+	s.bus.publish(stored)
+	return j, nil
+}
+
+// --- printing loop ---------------------------------------------------------
+
+func (s *Service) startRunner(id string) {
+	s.mu.Lock()
+	if _, ok := s.runners[id]; ok {
+		s.mu.Unlock()
+		return
+	}
+	r := &runner{wake: make(chan struct{}, 1)}
+	s.runners[id] = r
+	s.mu.Unlock()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() {
+			s.mu.Lock()
+			delete(s.runners, id)
+			s.mu.Unlock()
+		}()
+		if err := s.run(id, r); err != nil && !errors.Is(err, context.Canceled) {
+			s.log.Error("runner stopped", "job", id, "err", err)
+		}
+	}()
+}
+
+func (s *Service) wakeRunner(id string) {
+	s.mu.Lock()
+	r := s.runners[id]
+	s.mu.Unlock()
+	if r != nil {
+		select {
+		case r.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (s *Service) cancelPrint(id string) {
+	s.mu.Lock()
+	r := s.runners[id]
+	s.mu.Unlock()
+	if r != nil {
+		r.mu.Lock()
+		if r.cancelPrint != nil {
+			r.cancelPrint()
+		}
+		r.mu.Unlock()
+		select {
+		case r.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// run drives one job until it leaves the printing states.
+func (s *Service) run(id string, r *runner) error {
+	ctx := s.ctx
+	for {
+		var (
+			printLayer *job.Layer
+			wait       time.Duration
+			done       bool
+			closeNow   bool
+		)
+		_, err := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
+			switch j.State {
+			case job.StateReady, job.StatePrinting, job.StatePaused:
+			default:
+				done = true
+				return nil, nil
+			}
+			if j.PrintedLayers >= j.LayerCount() {
+				done, closeNow = true, true
+				return s.beginClose(j, job.ReasonCompleted), nil
+			}
+			next := j.PrintedLayers + 1
+			if j.CanPrintLayer(next) {
+				j.State = job.StatePrinting
+				j.WaitingSince = time.Time{}
+				l := j.Layers[next-1]
+				printLayer = &l
+				return []store.Event{ev("layer_started", map[string]any{"layer": next})}, nil
+			}
+			// No valid signature for the next layer: do not print, run the clock.
+			now := s.now()
+			if j.WaitingSince.IsZero() {
+				j.WaitingSince = now
+			}
+			idle := now.Sub(j.WaitingSince)
+			if idle >= s.cfg.StopAfter {
+				done, closeNow = true, true
+				return s.beginClose(j, job.ReasonPaymentTimeout), nil
+			}
+			var events []store.Event
+			if idle >= s.cfg.PauseAfter && j.State != job.StatePaused {
+				j.State = job.StatePaused
+				events = append(events, ev("paused", map[string]any{"waiting_for_layer": next, "amount_due": j.NextAmount(), "stop_in_ms": (s.cfg.StopAfter - idle).Milliseconds()}))
+			}
+			if j.State == job.StatePaused {
+				wait = s.cfg.StopAfter - idle
+			} else {
+				wait = s.cfg.PauseAfter - idle
+			}
+			return events, nil
+		})
+		if err != nil {
+			return err
+		}
+		if closeNow {
+			s.startCloser(id)
+		}
+		if done {
+			return nil
+		}
+		if printLayer != nil {
+			if err := s.printOne(ctx, id, r, *printLayer); err != nil {
+				return err
+			}
+			continue
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-r.wake:
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		}
+		t.Stop()
+	}
+}
+
+func (s *Service) printOne(ctx context.Context, id string, r *runner, l job.Layer) error {
+	pctx, cancel := context.WithCancel(ctx)
+	r.mu.Lock()
+	r.cancelPrint = cancel
+	r.mu.Unlock()
+	err := s.printer.PrintLayer(pctx, id, l)
+	r.mu.Lock()
+	r.cancelPrint = nil
+	r.mu.Unlock()
+	cancel()
+	if ctx.Err() != nil {
+		return ctx.Err() // server shutting down; layer will be reprinted after restart
+	}
+	_, uerr := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
+		if err != nil {
+			return []store.Event{ev("layer_aborted", map[string]any{"layer": l.Index, "error": err.Error()})}, nil
+		}
+		j.PrintedLayers = l.Index
+		return []store.Event{ev("layer_printed", map[string]any{"layer": l.Index, "of": j.LayerCount()})}, nil
+	})
+	return uerr
+}
+
+// --- closing ---------------------------------------------------------------
+
+func (s *Service) startCloser(id string) {
+	s.mu.Lock()
+	if s.closers[id] {
+		s.mu.Unlock()
+		return
+	}
+	s.closers[id] = true
+	s.mu.Unlock()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() {
+			s.mu.Lock()
+			delete(s.closers, id)
+			s.mu.Unlock()
+		}()
+		s.closeLoop(id)
+	}()
+}
+
+// closeLoop submits close with the latest commitment, retrying until it
+// lands. Losing this race to the payer's refund loses the operator's money,
+// so it never gives up while the server runs.
+func (s *Service) closeLoop(id string) {
+	ctx := s.ctx
+	delay := s.cfg.CloseRetry
+	for {
+		j, err := s.store.GetJob(ctx, id)
+		if err != nil {
+			s.log.Error("close: load job", "job", id, "err", err)
+			return
+		}
+		if j.State != job.StateClosing {
+			return
+		}
+		if j.LastAmount == 0 {
+			// Nothing was paid, so there is no commitment to close with. The
+			// payer reclaims the deposit with close_start + refund.
+			_, err := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
+				j.State = job.StateClosed
+				return []store.Event{ev("closed", map[string]any{"reason": j.Reason, "paid": int64(0), "refund": j.Total(), "tx": "", "note": "nothing paid; payer reclaims the deposit via close_start and refund"})}, nil
+			})
+			if err != nil {
+				s.log.Error("close: save", "job", id, "err", err)
+			}
+			return
+		}
+		res, cerr := s.channels.Close(ctx, j.ChannelID, j.LastAmount, j.LastSig)
+		if ctx.Err() != nil {
+			return
+		}
+		_, err = s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
+			if j.State != job.StateClosing {
+				return nil, nil
+			}
+			j.CloseAttempts++
+			if cerr != nil {
+				j.LastError = cerr.Error()
+				return []store.Event{ev("close_failed", map[string]any{"attempt": j.CloseAttempts, "error": cerr.Error(), "retry_in_ms": delay.Milliseconds()})}, nil
+			}
+			j.State, j.CloseTx, j.LastError = job.StateClosed, res.TxHash, ""
+			return []store.Event{ev("closed", map[string]any{"reason": j.Reason, "tx": res.TxHash, "paid": j.LastAmount, "refund": j.Refund(), "paid_layers": j.PaidLayers, "printed_layers": j.PrintedLayers})}, nil
+		})
+		if err != nil {
+			s.log.Error("close: save", "job", id, "err", err)
+		}
+		if cerr == nil {
+			s.log.Info("channel closed", "job", id, "tx", res.TxHash, "amount", j.LastAmount)
+			return
+		}
+		s.log.Warn("close failed, retrying", "job", id, "err", cerr, "in", delay)
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return
+		}
+		delay = min(delay*2, 30*time.Second)
+	}
+}
+
+// --- helpers ---------------------------------------------------------------
+
+func ev(typ string, data any) store.Event {
+	e := store.Event{Type: typ}
+	if data != nil {
+		b, _ := json.Marshal(data)
+		e.Data = b
+	}
+	return e
+}
+
+func newID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
