@@ -1,0 +1,17 @@
+funder    GDAF5FF7NV3ZOMJXN7D7MO3SHUXBQTIYADPE625RS3FMUIAXGAWX26I5
+recipient GBQS7UH7RQJM4Q3XWBURD5A7XFSIOBAX4XFMNZ5W3ZVLFHBEVH45RYWJ
+funded both accounts via friendbot; native SAC CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+upload wasm 63aecf7c81b5d2eba31bb080322cf60e378a0dbbd89656df3e2007522526fc92 tx 326d0d61062db6b7d141bc0c7387e43448ec035b2bbb3f34909103fd62b123ba
+channel CB3XAXVFDQOZVB7AOOAKPGFHM4FIP6ROOLANY76ZXXP3CISPZHFSITEI deploy tx 32f9a73624f5356a1424fc511f99c459c116a1fd38a0d86dd27bbdc426312017
+commitment #1 cumulative=10000000 bytes match prepare_commitment, sig verified locally
+commitment #2 cumulative=20000000 bytes match prepare_commitment, sig verified locally
+commitment #3 cumulative=30000000 bytes match prepare_commitment, sig verified locally
+forged close (amount+1) rejected by contract in simulation, as expected
+close tx d315b2e9c4000c1c32d03e8402b57c3d25f25b2e99cd17e644adee71e8286ce4 (fee 111114 stroops)
+recipient +30000000 (net of fee), funder +70000000, channel balance 0, withdrawn 30000000
+explorer:
+  https://stellar.expert/explorer/testnet/tx/326d0d61062db6b7d141bc0c7387e43448ec035b2bbb3f34909103fd62b123ba
+  https://stellar.expert/explorer/testnet/tx/32f9a73624f5356a1424fc511f99c459c116a1fd38a0d86dd27bbdc426312017
+  https://stellar.expert/explorer/testnet/tx/d315b2e9c4000c1c32d03e8402b57c3d25f25b2e99cd17e644adee71e8286ce4
+  https://stellar.expert/explorer/testnet/contract/CB3XAXVFDQOZVB7AOOAKPGFHM4FIP6ROOLANY76ZXXP3CISPZHFSITEI
+PASS
