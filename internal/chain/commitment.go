@@ -127,3 +127,8 @@ func symbol(s string) xdr.ScVal {
 	sym := xdr.ScSymbol(s)
 	return xdr.ScVal{Type: xdr.ScValTypeScvSymbol, Sym: &sym}
 }
+
+// EncodeContractID encodes a raw 32-byte contract id as a C... strkey.
+func EncodeContractID(id [32]byte) (string, error) {
+	return strkey.Encode(strkey.VersionByteContract, id[:])
+}

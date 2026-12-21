@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PayPrint: pay-per-layer 3D printing on Stellar</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+    { "imports": { "three": "./vendor/three/three.module.js", "three/addons/controls/OrbitControls.js": "./vendor/three/OrbitControls.js" } }
+  </script>
+</head>
+<body>
+  <header>
+    <div class="brand">PayPrint <span class="tag">Stellar testnet</span></div>
+    <div class="sub">Remote 3D printing paid layer by layer through a one-way payment channel. Stop at any time; you pay only for signed layers, the rest of the deposit is refunded.</div>
+  </header>
+
+  <div id="banner" class="banner" hidden></div>
+  <div class="notice">
+    <strong>Testnet demo.</strong> The server creates and funds a throwaway payer account with friendbot for you and deposits from it.
+    That is only acceptable on testnet; with real money the payer deploys the channel from their own wallet.
+    Your commitment signing key is generated in this browser and never leaves it.
+  </div>
+
+  <main>
+    <section class="viewer">
+      <div id="scene"></div>
+      <div class="overlay">
+        <div class="big"><span id="layerNow">0</span> <small>of</small> <span id="layerTotal">0</span></div>
+        <div class="label">layers printed</div>
+        <div id="stateBadge" class="badge state-idle">idle</div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="card">
+        <h2>Order</h2>
+        <div class="row">
+          <label for="model">Model</label>
+          <select id="model">
+            <option value="cube">Cube 40 mm</option>
+            <option value="vase">Vase 60 mm</option>
+          </select>
+        </div>
+        <div id="quote" class="quote">Loading prices...</div>
+        <div class="buttons">
+          <button id="startBtn" class="primary" disabled>Start</button>
+          <button id="stopBtn" class="danger" disabled>Stop (defect)</button>
+          <button id="newBtn" hidden>New order</button>
+        </div>
+        <label class="toggle"><input type="checkbox" id="autopay" checked> Sign the next layer automatically</label>
+        <div class="hint" id="autopayHint">Uncheck to withhold payment: the printer pauses, then stops and closes the channel.</div>
+      </div>
+
+      <div class="card">
+        <h2>Payment channel</h2>
+        <dl class="stats">
+          <dt>Deposit</dt><dd id="deposit">-</dd>
+          <dt>Paid (signed)</dt><dd id="paid">-</dd>
+          <dt>Remaining / refund</dt><dd id="remaining">-</dd>
+          <dt>Signed layers</dt><dd id="paidLayers">-</dd>
+          <dt>Next commitment</dt><dd id="nextAmount">-</dd>
+        </dl>
+        <div id="progress" class="progress"><div id="progressPaid"></div><div id="progressPrinted"></div></div>
+        <ul class="links" id="links"></ul>
+        <div id="closeStartWarn" class="warn" hidden></div>
+        <div id="demoBox" class="demo" hidden>
+          <button id="closeStartBtn" disabled>Demo: payer calls close_start</button>
+          <div class="hint">Makes the payer try to start a unilateral close on-chain. The server sees the event and closes with your latest signature before the waiting period ends.</div>
+        </div>
+      </div>
+
+      <div class="card log">
+        <h2>Events <span id="live" class="live">offline</span></h2>
+        <ol id="events" reversed></ol>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    Contract: <a href="https://github.com/stellar-experimental/one-way-channel" target="_blank" rel="noopener">stellar-experimental/one-way-channel</a> (unaudited) ·
+    <span id="selftest">commitment encoder: checking...</span> ·
+    operator <code id="operator">-</code>
+  </footer>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

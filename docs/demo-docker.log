@@ -1,0 +1,40 @@
+PayPrint demo on Stellar TESTNET (accounts are throwaway, funded by friendbot)
+server http://localhost:8090, operator GATTOOC6XVUZHQPTRPEVOQD45E7LFAHWS6NGEOICWRF2QSBJTDEVVWKD
+
+[1] 4 layers paid, then the client presses Stop (defect)
+  job fd12620c38b73207: 20 layers, deposit 36000000 stroops
+  opening channel on testnet (deploy + deposit)...
+  channel CBLCZ3JYRDP7UT4NJKMXLXLWENDT4FGIWGYMBUWDDIRCNM2Q276DHO5N
+  open tx 9c48fb758a27c5b0968dabd0f7b07b762a59e81e5c8d956d8f81bdd3a17edb0a
+  signed layer  1: cumulative 1800000 stroops
+  signed layer  2: cumulative 3600000 stroops
+  signed layer  3: cumulative 5400000 stroops
+  signed layer  4: cumulative 7200000 stroops
+  stop (defect) after 4/20 layers
+  closed (client_stop): operator paid 7200000, payer refunded 28800000
+  close tx e931330cb977a4964bcb515f91093b3aee4c704d2bed5263595ba74f61aa0ecf
+  on-chain: withdrawn 7200000, channel balance 0
+
+[2] 2 layers paid, then the payer calls close_start on-chain
+  job b4e98706a59db23f: 20 layers, deposit 36000000 stroops
+  opening channel on testnet (deploy + deposit)...
+  channel CCIJSP2KBA5RQBSGIAJEZ7OLQKLSDCCVQQZ3BJYHM3DWDX37DPZFOYDV
+  open tx 2951316c6b8f022b7a916019c85864d04e631c5859c3773f6eb1a532f8177df6
+  signed layer  1: cumulative 1800000 stroops
+  signed layer  2: cumulative 3600000 stroops
+  payer close_start tx c6158854e04fdf791cbfaf43079133d91a95405b9d247e980823255b8b4339e1; waiting for the operator to react
+  closed (payer_close_start): operator paid 3600000, payer refunded 32400000
+  close tx 94286ca17dc8637f917b45ac60f940b80121e7422006b3d22002715acc274fb9
+  on-chain: withdrawn 3600000, channel balance 0
+
+== Summary (testnet) ==
+client stops after 4 layers: reason=client_stop paid=7200000 refund=28800000
+  channel     https://stellar.expert/explorer/testnet/contract/CBLCZ3JYRDP7UT4NJKMXLXLWENDT4FGIWGYMBUWDDIRCNM2Q276DHO5N
+  open tx     https://stellar.expert/explorer/testnet/tx/9c48fb758a27c5b0968dabd0f7b07b762a59e81e5c8d956d8f81bdd3a17edb0a
+  close tx    https://stellar.expert/explorer/testnet/tx/e931330cb977a4964bcb515f91093b3aee4c704d2bed5263595ba74f61aa0ecf
+payer calls close_start after 2 layers: reason=payer_close_start paid=3600000 refund=32400000
+  channel     https://stellar.expert/explorer/testnet/contract/CCIJSP2KBA5RQBSGIAJEZ7OLQKLSDCCVQQZ3BJYHM3DWDX37DPZFOYDV
+  open tx     https://stellar.expert/explorer/testnet/tx/2951316c6b8f022b7a916019c85864d04e631c5859c3773f6eb1a532f8177df6
+  close_start https://stellar.expert/explorer/testnet/tx/c6158854e04fdf791cbfaf43079133d91a95405b9d247e980823255b8b4339e1
+  close tx    https://stellar.expert/explorer/testnet/tx/94286ca17dc8637f917b45ac60f940b80121e7422006b3d22002715acc274fb9
+DEMO OK

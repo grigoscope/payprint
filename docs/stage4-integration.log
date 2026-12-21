@@ -1,0 +1,14 @@
+=== RUN   TestTestnetFullCycle
+=== RUN   TestTestnetFullCycle/stop_after_3_layers
+    testnet_test.go:141:   close tx dda9d5f6c946267ab89843d397424adf7c356075bec99faa8291ee78190ab62f
+=== RUN   TestTestnetFullCycle/payer_close_start_is_answered_with_close
+    testnet_test.go:141:   close tx 73a8ea18ee23f7e2ea51cf4f291a5958f2952b940a25f9972bbff96dd6a5e051
+--- PASS: TestTestnetFullCycle (53.64s)
+=== RUN   TestTestnetRestartRecovery
+    testnet_test.go:135: recovered job closed: channel CBVWXNOTNRURZC6MHYPIY7ZKQWCRZ6E2D667PVEPGSODGPKX3WFSV2VD close tx 4d96d6d0872e32d303b9c3bcc6c9c64c49926b5ccdba151eb53a4427e5fee796
+--- PASS: TestTestnetRestartRecovery (28.87s)
+=== RUN   TestTestnetRecoverInterruptedOpen
+    testnet_test.go:189: recovered channel CAD6XTV2VDN7UAPH6FNGTMDG5BKIDCB32OJZGCBEHNTDFONGE4JGNR4C (deploy tx ba8218c3f3ee12436bd6ece0408f33c6802b4c8462452cc04a254fb3febfd048)
+--- PASS: TestTestnetRecoverInterruptedOpen (14.83s)
+PASS
+ok  	github.com/grigoscope/payprint/integration	97.355s

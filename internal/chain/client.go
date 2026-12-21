@@ -93,6 +93,9 @@ func (c *Client) NativeTokenID() (string, error) {
 // Fund creates and funds a testnet account via friendbot. An account that
 // already exists is not an error.
 func (c *Client) Fund(ctx context.Context, address string) error {
+	if _, err := c.rpc.LoadAccount(ctx, address); err == nil {
+		return nil // already exists
+	}
 	u := c.friendbot + "?addr=" + url.QueryEscape(address)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -107,7 +110,7 @@ func (c *Client) Fund(ctx context.Context, address string) error {
 	if resp.StatusCode == http.StatusOK {
 		return nil
 	}
-	if strings.Contains(string(body), "createAccountAlreadyExist") {
+	if strings.Contains(string(body), "createAccountAlreadyExist") || strings.Contains(string(body), "already funded") {
 		return nil
 	}
 	return fmt.Errorf("friendbot: status %d: %s", resp.StatusCode, truncate(string(body), 300))
@@ -147,6 +150,21 @@ type ChannelParams struct {
 	To                  string // G... recipient
 	Amount              int64  // initial deposit, stroops
 	RefundWaitingPeriod uint32 // ledgers
+	// Salt fixes the contract address (see ChannelID). Zero means random.
+	Salt [32]byte
+}
+
+// ChannelID returns the address a channel deployed by deployer with salt
+// will get, before deploying it.
+func (c *Client) ChannelID(deployer string, salt [32]byte) (string, error) {
+	addr, err := AccountAddress(deployer)
+	if err != nil {
+		return "", err
+	}
+	return c.contractID(xdr.ContractIdPreimage{
+		Type:        xdr.ContractIdPreimageTypeContractIdPreimageFromAddress,
+		FromAddress: &xdr.ContractIdPreimageFromAddress{Address: addr, Salt: xdr.Uint256(salt)},
+	})
 }
 
 // DeployChannel deploys a new channel contract with the funder as deployer.
@@ -171,9 +189,11 @@ func (c *Client) DeployChannel(ctx context.Context, funder *keypair.Full, p Chan
 	if err != nil {
 		return "", TxResult{}, err
 	}
-	var salt xdr.Uint256
-	if _, err := rand.Read(salt[:]); err != nil {
-		return "", TxResult{}, err
+	salt := xdr.Uint256(p.Salt)
+	if p.Salt == ([32]byte{}) {
+		if _, err := rand.Read(salt[:]); err != nil {
+			return "", TxResult{}, err
+		}
 	}
 	preimage := xdr.ContractIdPreimage{
 		Type:        xdr.ContractIdPreimageTypeContractIdPreimageFromAddress,
@@ -475,4 +495,28 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "..."
+}
+
+// CodeInstalled reports whether contract code with this hash is live on the
+// network (testnet is reset periodically, so a cached hash can go stale).
+func (c *Client) CodeInstalled(ctx context.Context, hash [32]byte) (bool, error) {
+	key := xdr.LedgerKey{Type: xdr.LedgerEntryTypeContractCode, ContractCode: &xdr.LedgerKeyContractCode{Hash: xdr.Hash(hash)}}
+	b64, err := xdr.MarshalBase64(key)
+	if err != nil {
+		return false, err
+	}
+	resp, err := c.rpc.GetLedgerEntries(ctx, protocol.GetLedgerEntriesRequest{Keys: []string{b64}})
+	if err != nil {
+		return false, fmt.Errorf("getLedgerEntries: %w", err)
+	}
+	return len(resp.Entries) > 0, nil
+}
+
+// LedgerRange returns the oldest and latest ledger the RPC has data for.
+func (c *Client) LedgerRange(ctx context.Context) (oldest, latest uint32, err error) {
+	h, err := c.rpc.GetHealth(ctx)
+	if err != nil {
+		return 0, 0, fmt.Errorf("getHealth: %w", err)
+	}
+	return h.OldestLedger, h.LatestLedger, nil
 }
