@@ -115,13 +115,13 @@ function render() {
   $("fundBtn").hidden = !state.wallet || locked;
   $("fundBtn").disabled = busy;
   $("walletStatus").innerHTML = state.wallet
-    ? `Connected: <code>${state.wallet}</code>. The deposit comes from this account; it needs the deposit plus about 1 XLM for fees and reserves.`
-    : "Not connected. Install Varial (formerly Freighter), switch it to Testnet, then connect.";
+    ? `Connected <code title="${state.wallet}">${short(state.wallet)}</code>`
+    : "Install Varial (formerly Freighter), switch it to Testnet, then connect.";
   // close_start: from the wallet that funded the job, or the demo payer.
   const canCloseStart = state.jobPayer ? state.wallet === state.jobPayer : !!info?.demo;
   $("closeStartBtn").disabled = busy || !j || !ACTIVE.includes(j.state) || state.watchOnly || !canCloseStart;
   $("demoBox").hidden = !(info && (info.demo || state.jobPayer));
-  $("closeStartBtn").textContent = state.jobPayer ? "Sign close_start in my wallet" : "Demo: payer calls close_start";
+  $("closeStartBtn").textContent = state.jobPayer ? "Sign close_start in my wallet" : "Payer calls close_start";
 
   if (!j) {
     const q = state.models[$("model").value];
@@ -130,6 +130,7 @@ function render() {
     setBadge("idle");
     for (const id of ["deposit", "paid", "charged", "remaining", "paidLayers", "nextAmount"]) $(id).textContent = "-";
     $("links").innerHTML = "";
+    $("statusLine").textContent = "";
     $("progressPaid").style.width = $("progressPrinted").style.width = "0";
     $("closeStartWarn").hidden = true;
     return;
@@ -139,8 +140,9 @@ function render() {
   setBadge(j.state, j.reason);
   $("deposit").innerHTML = fmt(j.deposit);
   $("paid").innerHTML = fmt(j.paid);
-  $("charged").innerHTML = fmt(j.charged ?? j.paid) + (j.charged < j.paid ? "<small>aborted layer not charged</small>" : "");
-  $("remaining").innerHTML = fmt(j.remaining);
+  $("charged").innerHTML = xlm(j.charged ?? j.paid) + (j.charged < j.paid ? "<small>unfinished layer not charged</small>" : "");
+  $("remaining").innerHTML = xlm(j.remaining);
+  $("statusLine").innerHTML = statusLine(j);
   $("paidLayers").textContent = `${j.paid_layers} / ${j.layer_count}`;
   $("nextAmount").innerHTML = j.next_amount ? fmt(j.next_amount) : "-";
   $("progressPaid").style.width = `${(100 * j.paid_layers) / j.layer_count}%`;
@@ -150,16 +152,14 @@ function render() {
   if (j.links?.channel) links.push(`Channel <a href="${j.links.channel}" target="_blank" rel="noopener">${short(j.channel_id)}</a>`);
   if (j.links?.open_tx) links.push(`Open + deposit tx <a href="${j.links.open_tx}" target="_blank" rel="noopener">${short(j.open_tx)}</a>`);
   if (j.links?.close_tx) links.push(`Close tx <a href="${j.links.close_tx}" target="_blank" rel="noopener">${short(j.close_tx)}</a>`);
-  if (j.state === "closing") links.push(`<span class="spinner"></span>Closing on testnet${j.close_attempts ? ` (attempt ${j.close_attempts + 1})` : ""}...`);
-  if (j.state === "closed" && !j.close_tx) links.push("Nothing was paid, so there was nothing to close with.");
   $("links").innerHTML = links.map((l) => `<li>${l}</li>`).join("");
 
   const w = $("closeStartWarn");
   if (j.close_start_effective_ledger) {
     w.hidden = false;
     w.textContent = j.state === "closed"
-      ? `The payer started a unilateral close (effective at ledger ${j.close_start_effective_ledger}); the operator closed first with the latest signature.`
-      : `Payer called close_start, effective at ledger ${j.close_start_effective_ledger}. Closing with the latest signature...`;
+      ? "The payer tried to close the channel alone. The operator closed first with the latest payment."
+      : "The payer is trying to close the channel alone. Closing now with the latest payment...";
   } else {
     w.hidden = true;
   }
@@ -174,45 +174,61 @@ function render() {
   });
 }
 
+const STATE_LABELS = { idle: "ready", awaiting_signature: "waiting for wallet", ready: "starting", printing: "printing", paused: "paused", closing: "settling", closed: "done" };
+const REASON_LABELS = { completed: "completed", client_stop: "stopped by you", payment_timeout: "stopped: no payment", payer_close_start: "closed by operator" };
+
 function setBadge(s, reason) {
   const b = $("stateBadge");
-  const labels = { completed: "completed", client_stop: "stopped by client", payment_timeout: "stopped: no payment", payer_close_start: "closed after payer close_start" };
-  b.textContent = s === "closed" && reason ? labels[reason] || reason : s;
+  b.textContent = s === "closed" && reason ? REASON_LABELS[reason] || reason : STATE_LABELS[s] || s;
   b.className = `badge state-${s}`;
+}
+
+/** One plain sentence under the progress bar. */
+function statusLine(j) {
+  switch (j.state) {
+    case "awaiting_signature": return "Approve the deposit in your wallet to start.";
+    case "ready": return '<span class="spinner"></span>Starting the printer...';
+    case "printing": return `Layer ${state.printingIndex || j.printed_layers + 1} of ${j.layer_count} is printing.`;
+    case "paused": return "Waiting for your payment. The printer stops if none comes.";
+    case "closing": return '<span class="spinner"></span>Settling on Stellar testnet...';
+    case "closed": return j.close_tx ? `Done. Settled on-chain: you got <b>${xlm(j.remaining)}</b> back.` : "Done. Nothing was paid, so nothing had to be settled.";
+    default: return "";
+  }
 }
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+// [text, class, minor]: minor events are hidden unless "all events" is on.
 function describe(e) {
   const d = e.data || {};
   switch (e.type) {
-    case "job_created": return [`Order created: ${d.model}, ${d.layers} layers, price ${xlm(d.total)}`];
-    case "awaiting_signature": return [`Deposit transaction prepared for ${short(d.payer)}; waiting for the wallet signature`];
-    case "channel_opening": return [`Opening payment channel, deposit ${xlm(d.deposit)}${d.payer ? " from the payer's wallet" : ""}...`];
-    case "channel_opened": return [`Channel open ${short(d.channel_id)}, deposit ${xlm(d.deposit)}`, "good"];
-    case "open_failed": return [`Channel open failed: ${d.error}`, "bad"];
-    case "payment_accepted": return [`Signed layer ${d.layer}: +${xlm(d.price)}, cumulative ${xlm(d.amount)}`, "good"];
+    case "job_created": return [`Order: ${d.model}, ${d.layers} layers, ${xlm(d.total)}`, "", true];
+    case "awaiting_signature": return ["Waiting for the deposit signature in your wallet"];
+    case "channel_opening": return [`Depositing ${xlm(d.deposit)}...`];
+    case "channel_opened": return [`Deposit of ${xlm(d.deposit)} locked in the channel`, "good"];
+    case "open_failed": return [`Deposit failed: ${d.error}`, "bad"];
+    case "payment_accepted": return [`Paid for layer ${d.layer}: ${xlm(d.price)}`, "", true];
     case "payment_rejected": return [`Payment rejected: ${d.error}`, "bad"];
-    case "layer_started": return [`Printing layer ${d.layer}`];
-    case "layer_printed": return [`Layer ${d.layer}/${d.of} done`];
-    case "layer_aborted": return [`Layer ${d.layer} aborted`, "bad"];
-    case "paused": return [`Paused: no signature for layer ${d.waiting_for_layer}. Auto-stop in ${Math.round(d.stop_in_ms / 1000)} s`, "bad"];
-    case "resumed": return ["Payment received, resuming", "good"];
-    case "recovered": return [`Server restarted; job restored (${d.paid_layers} paid, ${d.printed_layers} printed)`];
-    case "close_start_detected": return [`Payer close_start seen at ledger ${d.ledger}; ${d.ledgers_left} ledgers to react`, "bad"];
-    case "stopping": return [`Stopping (${d.reason}): operator gets ${xlm(d.paid)}, refund ${xlm(d.refund)}` + (d.signed > d.paid ? `; the aborted layer is not charged (${xlm(d.signed - d.paid)} stays with you)` : "")];
-    case "close_failed": return [`Close attempt ${d.attempt} failed: ${d.error}`, "bad"];
-    case "closed": return [d.tx ? `Channel closed: operator ${xlm(d.paid)}, payer refund ${xlm(d.refund)}` : `Closed: ${d.note || "no channel"}`, "good"];
-    default: return [e.type];
+    case "layer_started": return [`Printing layer ${d.layer}`, "", true];
+    case "layer_printed": return [`Layer ${d.layer} of ${d.of} printed`];
+    case "layer_aborted": return [`Layer ${d.layer} stopped halfway`, "bad"];
+    case "paused": return [`Paused: waiting for payment for layer ${d.waiting_for_layer}`, "bad"];
+    case "resumed": return ["Payment received, printing again", "good"];
+    case "recovered": return ["Server restarted; your order was restored"];
+    case "close_start_detected": return ["The payer tried to close the channel alone", "bad"];
+    case "stopping": return [`Stopping: operator gets ${xlm(d.paid)}, you get ${xlm(d.refund)} back` + (d.signed > d.paid ? " (the unfinished layer is not charged)" : "")];
+    case "close_failed": return [`Settlement attempt ${d.attempt} failed, retrying`, "bad"];
+    case "closed": return [d.tx ? `Settled on-chain: operator ${xlm(d.paid)}, back to you ${xlm(d.refund)}` : "Done, nothing to settle", "good"];
+    default: return [e.type, "", true];
   }
 }
 
 function logEvent(e) {
-  const [text, cls] = describe(e);
+  const [text, cls, minor] = describe(e);
   const li = document.createElement("li");
-  if (cls) li.className = cls;
+  li.className = [cls, minor && "minor"].filter(Boolean).join(" ");
   const t = new Date(e.at);
   li.innerHTML = `<time>${t.toLocaleTimeString()}</time>${escapeHtml(text)}`;
   $("events").prepend(li);
@@ -311,7 +327,7 @@ async function start() {
     if (state.jobPayer) {
       await openFromWallet();
     } else {
-      banner('<span class="spinner"></span>Deploying the payment channel on Stellar testnet and depositing the full price. This usually takes 10-30 s...', "info");
+      banner('<span class="spinner"></span>Depositing the price on Stellar testnet. About 10-30 s...', "info");
       state.job = await api("POST", `/jobs/${job.id}/channel`, { commitment_key: state.key.publicHex });
       banner(null);
     }
@@ -333,14 +349,14 @@ async function start() {
 async function openFromWallet() {
   const j = state.job;
   if (state.wallet !== state.jobPayer) throw new Error(`Connect the wallet ${short(state.jobPayer)} that pays for this order.`);
-  banner('<span class="spinner"></span>Preparing the deposit transaction...', "info");
+  banner('<span class="spinner"></span>Preparing the deposit...', "info");
   state.job = await api("POST", `/jobs/${j.id}/channel`, { commitment_key: state.key.publicHex, payer: state.jobPayer });
   const tx = state.job.wallet_tx;
   if (!tx) throw new Error(`Server returned no transaction to sign (state ${state.job.state}).`);
   render();
-  banner(`<span class="spinner"></span>Approve the deposit of ${xlm(state.job.deposit)} in your wallet. It deploys channel ${short(tx.channel_id)} with ${short(state.info.recipient)} as the recipient.`, "info");
+  banner(`<span class="spinner"></span>Approve the deposit of ${xlm(state.job.deposit)} in your wallet.`, "info");
   const signed = await signInWallet(tx, state.jobPayer);
-  banner('<span class="spinner"></span>Submitting the signed deposit to Stellar testnet. This usually takes 10-30 s...', "info");
+  banner('<span class="spinner"></span>Sending the deposit to Stellar testnet. About 10-30 s...', "info");
   state.job = await api("POST", `/jobs/${j.id}/channel/submit`, { signed_tx: signed });
   banner(null);
 }
@@ -402,7 +418,7 @@ async function payerCloseStart() {
       banner('<span class="spinner"></span>Demo payer is calling close_start on testnet...', "info");
       r = await api("POST", `/demo/jobs/${state.job.id}/payer-close-start`);
     }
-    banner(`Payer close_start submitted: <a target="_blank" rel="noopener" href="${state.info.explorer}/tx/${r.tx}">${short(r.tx)}</a>. Waiting for the operator's watcher...`, "info");
+    banner(`Payer's close_start is on-chain (<a target="_blank" rel="noopener" href="${state.info.explorer}/tx/${r.tx}">tx</a>). The operator should close first in a few seconds...`, "info");
   } catch (e) {
     banner(`close_start failed: ${escapeHtml(e.message)}`);
   } finally {
@@ -432,7 +448,7 @@ async function fund() {
   banner('<span class="spinner"></span>Asking friendbot to fund your testnet account...', "info");
   try {
     await api("POST", "/testnet/fund", { address: state.wallet });
-    banner("Testnet account funded (friendbot gives 10,000 test XLM to new accounts).", "info");
+    banner("Funded with 10,000 test XLM.", "info");
   } catch (e) {
     banner(`Funding failed: ${escapeHtml(e.message)}`);
   } finally {
@@ -478,7 +494,7 @@ function showQuote() {
   if (!q) return;
   if (!state.job) scene.setLayers(q.layers);
   const first = q.layers[0].price;
-  $("quote").innerHTML = `First layer <b>${xlm(first)}</b>. The full price <b>${xlm(q.deposit)}</b> is deposited; whatever is not printed comes back when you stop.`;
+  $("quote").innerHTML = `Deposit <b>${xlm(q.deposit)}</b>, from <b>${xlm(first)}</b> per layer. Unprinted layers come back.`;
   render();
 }
 
@@ -544,6 +560,7 @@ async function init() {
   for (const r of document.querySelectorAll('input[name="payer"]')) r.addEventListener("change", render);
   $("model").addEventListener("change", showQuote);
   $("autopay").addEventListener("change", () => { render(); maybePay(); });
+  $("verbose").addEventListener("change", (e) => document.querySelector(".log").classList.toggle("verbose", e.target.checked));
 
   if (!window.isSecureContext || !(await ed25519Supported())) {
     banner("This browser does not support WebCrypto Ed25519 (needs Chrome 137+, Firefox 129+ or Safari 17+, over http://localhost or https). The commitment key must be generated in the browser.");
@@ -551,7 +568,7 @@ async function init() {
   }
   state.netId = await networkId();
   const ok = await selfTest();
-  $("selftest").textContent = ok ? "commitment encoder: matches on-chain test vector" : "commitment encoder: MISMATCH";
+  $("selftest").textContent = ok ? "matches on-chain test vector" : "MISMATCH";
   if (!ok) { banner("Commitment encoder self-test failed; refusing to sign."); return; }
 
   try {

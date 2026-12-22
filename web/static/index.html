@@ -16,11 +16,9 @@
       <span class="name">PayPrint</span>
       <span class="tag">Stellar testnet</span>
     </div>
-    <p class="sub">Remote 3D printing paid <b>layer by layer</b> through a one-way payment channel.
-      Stop at any moment: you pay only for printed layers, the rest of the deposit comes back.</p>
     <ol class="how">
-      <li><span>1</span>Deposit the price into a channel</li>
-      <li><span>2</span>Sign a tiny payment per layer</li>
+      <li><span>1</span>Deposit the price</li>
+      <li><span>2</span>Pay per printed layer</li>
       <li><span>3</span>Stop any time, get the rest back</li>
     </ol>
   </header>
@@ -46,9 +44,10 @@
       </section>
 
       <section class="card log">
-        <h2>Event log <span id="live" class="live">offline</span></h2>
+        <h2>What's happening <span id="live" class="live">offline</span>
+          <label class="more"><input type="checkbox" id="verbose"> all events</label></h2>
         <ol id="events" reversed></ol>
-        <div class="empty" id="eventsEmpty">Events from the printer and the channel appear here.</div>
+        <div class="empty" id="eventsEmpty">Pick a model and start: progress shows up here.</div>
       </section>
     </div>
 
@@ -66,9 +65,9 @@
           <legend>Who pays the deposit</legend>
           <div class="choices">
             <label class="choice"><input type="radio" name="payer" value="demo" checked>
-              <span><b>Demo payer</b><small>Server-funded testnet account. Nothing to install.</small></span></label>
+              <span><b>Demo account</b><small>Nothing to install.</small></span></label>
             <label class="choice"><input type="radio" name="payer" value="wallet" id="payerWallet">
-              <span><b>My wallet</b><small>Varial (formerly Freighter) on Testnet. You sign the deposit.</small></span></label>
+              <span><b>My wallet</b><small>Varial / Freighter, Testnet.</small></span></label>
           </div>
           <div id="walletBox" class="wallet" hidden>
             <div class="buttons">
@@ -86,37 +85,43 @@
         </div>
         <label class="switch"><input type="checkbox" id="autopay" checked><span class="track"></span>
           <span>Sign the next layer automatically</span></label>
-        <div class="hint" id="autopayHint">Turn off to withhold payment: the printer pauses, then stops and closes the channel.</div>
+        <div class="hint" id="autopayHint">Turn off to stop paying: the printer pauses, then stops.</div>
       </section>
 
       <section class="card">
-        <h2>2 · Payment channel</h2>
+        <h2>2 · Payment</h2>
         <div class="split">
           <div class="kpi"><div class="k">Operator gets</div><div class="v" id="charged">-</div></div>
           <div class="kpi refund"><div class="k">Back to you</div><div class="v" id="remaining">-</div></div>
         </div>
-        <div id="progress" class="progress" title="Blue: signed. Gold: printed."><div id="progressPaid"></div><div id="progressPrinted"></div></div>
-        <dl class="stats">
-          <dt>Deposit</dt><dd id="deposit">-</dd>
-          <dt>Signed so far</dt><dd id="paid">-</dd>
-          <dt>Signed layers</dt><dd id="paidLayers">-</dd>
-          <dt>Next commitment</dt><dd id="nextAmount">-</dd>
-        </dl>
-        <ul class="links" id="links"></ul>
+        <div id="progress" class="progress" title="Blue: paid. Gold: printed."><div id="progressPaid"></div><div id="progressPrinted"></div></div>
+        <div id="statusLine" class="status-line"></div>
         <div id="closeStartWarn" class="warn" hidden></div>
-        <div id="demoBox" class="demo" hidden>
-          <button id="closeStartBtn" disabled>Payer calls close_start</button>
-          <div class="hint" id="closeStartHint">The payer tries a unilateral close on-chain. The server sees it and closes with your latest signature before the waiting period ends.</div>
-        </div>
+        <details class="tech" id="tech">
+          <summary>On-chain details</summary>
+          <dl class="stats">
+            <dt>Deposit</dt><dd id="deposit">-</dd>
+            <dt>Signed so far</dt><dd id="paid">-</dd>
+            <dt>Signed layers</dt><dd id="paidLayers">-</dd>
+            <dt>Next commitment</dt><dd id="nextAmount">-</dd>
+            <dt>Operator</dt><dd><code id="operator">-</code></dd>
+            <dt>Commitment encoder</dt><dd id="selftest">checking...</dd>
+          </dl>
+          <ul class="links" id="links"></ul>
+          <div id="demoBox" class="demo" hidden>
+            <button id="closeStartBtn" disabled>Payer calls close_start</button>
+            <div class="hint" id="closeStartHint">Test a cheating payer: they try to close the channel on-chain alone. The server notices and closes first with your latest signature.</div>
+          </div>
+          <p class="hint">Your per-layer signing key is made in this browser and never leaves it.</p>
+        </details>
       </section>
     </aside>
   </main>
 
   <footer>
-    <span>Contract <a href="https://github.com/stellar-experimental/one-way-channel" target="_blank" rel="noopener">stellar-experimental/one-way-channel</a> (unaudited)</span>
-    <span id="selftest">commitment encoder: checking...</span>
-    <span>operator <code id="operator">-</code></span>
-    <span>Your per-layer signing key is generated in this browser and never leaves it. Testnet only.</span>
+    <span>Stellar testnet only · test XLM, no real money</span>
+    <span><a href="https://github.com/stellar-experimental/one-way-channel" target="_blank" rel="noopener">one-way-channel</a> contract (unaudited)</span>
+    <span><a href="https://github.com/grigoscope/payprint" target="_blank" rel="noopener">Source</a></span>
   </footer>
   <script src="vendor/varial/index.min.js"></script>
   <script type="module" src="app.js"></script>
