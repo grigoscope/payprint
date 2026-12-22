@@ -1,17 +1,24 @@
 # One command: docker compose up  ->  http://localhost:8080
-# Stellar TESTNET only. Settings: copy .env.example to .env (optional).
+# Stellar TESTNET only. Settings: copy .env.example to .env (optional);
+# Compose reads .env for the ${...} values below. Empty means the built-in default.
 services:
   payprint:
     build: .
     image: payprint:local
     ports:
       - "${PAYPRINT_PORT:-8080}:8080"
-    env_file:
-      - path: .env
-        required: false
     environment:
       PAYPRINT_ADDR: ":8080"
       PAYPRINT_DB: /data/payprint.db
+      PAYPRINT_RPC_URL: ${PAYPRINT_RPC_URL:-}
+      PAYPRINT_FRIENDBOT_URL: ${PAYPRINT_FRIENDBOT_URL:-}
+      PAYPRINT_RECIPIENT_SECRET: ${PAYPRINT_RECIPIENT_SECRET:-}
+      PAYPRINT_LAYER_TIME: ${PAYPRINT_LAYER_TIME:-}
+      PAYPRINT_PAUSE_AFTER: ${PAYPRINT_PAUSE_AFTER:-}
+      PAYPRINT_STOP_AFTER: ${PAYPRINT_STOP_AFTER:-}
+      PAYPRINT_REFUND_WAIT_LEDGERS: ${PAYPRINT_REFUND_WAIT_LEDGERS:-}
+      PAYPRINT_WATCH_EVERY: ${PAYPRINT_WATCH_EVERY:-}
+      PAYPRINT_DEMO_ENDPOINTS: ${PAYPRINT_DEMO_ENDPOINTS:-}
     volumes:
       - payprint-data:/data
     restart: unless-stopped
