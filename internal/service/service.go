@@ -202,7 +202,11 @@ func (s *Service) CreateJob(ctx context.Context, model, idemKey string) (*job.Jo
 	}
 	e := ev("job_created", map[string]any{"model": model, "layers": j.LayerCount(), "total": j.Total()})
 	e.At = s.now()
-	return s.store.CreateJob(ctx, j, idemKey, e)
+	got, created, err := s.store.CreateJob(ctx, j, idemKey, e)
+	if err == nil && !created && got.Model != model {
+		return nil, false, fmt.Errorf("%w: Idempotency-Key was already used for a %s job", ErrConflict, got.Model)
+	}
+	return got, created, err
 }
 
 // Get returns a job.
@@ -230,6 +234,8 @@ func (s *Service) OpenChannel(ctx context.Context, id string, key [32]byte) (*jo
 			j.LastError = ""
 			proceed = true
 			return []store.Event{ev("channel_opening", map[string]any{"commitment_key": hex.EncodeToString(key[:]), "deposit": j.Total()})}, nil
+		case j.Terminal() && hex.EncodeToString(j.CommitmentKey) != hex.EncodeToString(key[:]):
+			return nil, fmt.Errorf("%w: job is closed", ErrConflict)
 		case hex.EncodeToString(j.CommitmentKey) != hex.EncodeToString(key[:]):
 			return nil, fmt.Errorf("%w: job already has a different commitment key", ErrConflict)
 		default:

@@ -74,7 +74,7 @@ func (s *Server) EnableDemo(d DemoPayer) {
 		defer cancel()
 		tx, err := d.PayerCloseStart(ctx, r.PathValue("id"))
 		if err != nil {
-			if errors.Is(err, service.ErrNotFound) {
+			if errors.Is(err, service.ErrNotFound) || errors.Is(err, service.ErrConflict) {
 				s.fail(w, err)
 				return
 			}
@@ -204,7 +204,7 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "unknown_model", err.Error())
 			return
 		}
-		s.internal(w, err)
+		s.fail(w, err)
 		return
 	}
 	status := http.StatusCreated
