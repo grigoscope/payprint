@@ -13,11 +13,14 @@ info:
     `ScVal::Map{amount: I128, channel: Address, domain: Symbol("chancmmt"), network: BytesN<32>}` (XDR).
   license:
     name: Apache-2.0
+    identifier: Apache-2.0
+security: []  # no authentication: see "Limitations" in the README
 servers:
   - url: http://localhost:8080
 paths:
   /health:
     get:
+      operationId: getHealth
       summary: Liveness and server info
       responses:
         "200":
@@ -38,6 +41,7 @@ paths:
                       explorer: { type: string }
   /models:
     get:
+      operationId: listModels
       summary: Price list (layers and deposit per model), for quoting before ordering
       responses:
         "200":
@@ -57,12 +61,13 @@ paths:
                         layers: { type: array, items: { $ref: "#/components/schemas/Layer" } }
   /jobs:
     post:
+      operationId: createJob
       summary: Create a job for a model; returns layers and prices
       parameters:
         - in: header
           name: Idempotency-Key
           schema: { type: string, maxLength: 128 }
-          description: Repeating a request with the same key returns the first job (200 instead of 201).
+          description: Repeating a request with the same key returns the first job (200 instead of 201). Reusing the key for a different model is a 409.
       requestBody:
         required: true
         content:
@@ -77,9 +82,11 @@ paths:
         "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
         "200": { description: Replayed (same Idempotency-Key), content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
         "400": { $ref: "#/components/responses/Error" }
+        "409": { description: Idempotency-Key already used for a different request, $ref: "#/components/responses/Error" }
   /jobs/{id}:
     parameters: [{ $ref: "#/components/parameters/id" }]
     get:
+      operationId: getJob
       summary: Job state
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
@@ -87,6 +94,7 @@ paths:
   /jobs/{id}/channel:
     parameters: [{ $ref: "#/components/parameters/id" }]
     post:
+      operationId: openChannel
       summary: Open the payment channel for the client's commitment key
       description: |
         Deploys a one-way-channel contract on testnet with deposit = full job price.
@@ -102,7 +110,7 @@ paths:
               required: [commitment_key]
               additionalProperties: false
               properties:
-                commitment_key: { type: string, pattern: "^[0-9a-f]{64}$", description: ed25519 public key, hex }
+                commitment_key: { type: string, pattern: "^[0-9a-f]{64}$", description: "ed25519 public key, hex" }
       responses:
         "200": { description: Channel open (or already open), content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
         "202": { description: Another request is opening the channel right now, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
@@ -113,6 +121,7 @@ paths:
   /jobs/{id}/pay:
     parameters: [{ $ref: "#/components/parameters/id" }]
     post:
+      operationId: payLayer
       summary: Pay for the next layer with a signed cumulative commitment
       description: |
         `amount` must equal `next_amount` (cumulative price through the next layer).
@@ -129,7 +138,7 @@ paths:
               additionalProperties: false
               properties:
                 amount: { type: integer, format: int64, minimum: 0, description: Cumulative stroops }
-                signature: { type: string, pattern: "^[0-9a-f]{128}$", description: ed25519 signature, hex }
+                signature: { type: string, pattern: "^[0-9a-f]{128}$", description: "ed25519 signature, hex" }
       responses:
         "200":
           description: Accepted (or replay of the last accepted payment)
@@ -147,6 +156,7 @@ paths:
   /jobs/{id}/stop:
     parameters: [{ $ref: "#/components/parameters/id" }]
     post:
+      operationId: stopJob
       summary: Stop printing (e.g. defect) and close the channel with the latest commitment
       description: The operator receives what was paid; the rest of the deposit is refunded to the payer by the same close transaction. Idempotent.
       responses:
@@ -157,6 +167,7 @@ paths:
   /jobs/{id}/events:
     parameters: [{ $ref: "#/components/parameters/id" }]
     get:
+      operationId: streamEvents
       summary: Server-Sent Events with progress and payments
       description: |
         Replays the stored event log (after `Last-Event-ID` or `?after=`), then streams live events.
@@ -177,6 +188,7 @@ paths:
   /demo/jobs/{id}/payer-close-start:
     parameters: [{ $ref: "#/components/parameters/id" }]
     post:
+      operationId: demoPayerCloseStart
       summary: "DEMO ONLY (testnet): the server, acting as the payer, calls close_start on the channel"
       description: |
         Exists to show the operator-side protection: the close_start watcher sees the event and closes
@@ -192,6 +204,7 @@ paths:
                 properties:
                   tx: { type: string }
         "404": { $ref: "#/components/responses/Error" }
+        "409": { description: Job has no channel or is already closed, $ref: "#/components/responses/Error" }
         "502": { $ref: "#/components/responses/Error" }
 components:
   parameters:
