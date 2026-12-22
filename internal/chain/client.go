@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/stellar/go-stellar-sdk/clients/rpcclient"
@@ -47,6 +48,7 @@ type Client struct {
 	friendbot  string
 	passphrase string
 	networkID  [32]byte
+	sources    sync.Map // account address -> chan struct{} (capacity 1): one transaction in flight per account
 }
 
 // New returns a Client. It refuses any network other than testnet.
@@ -418,8 +420,31 @@ type UnsignedTx struct {
 	Hash string `json:"hash"`
 }
 
+// lockSource waits until no other transaction from address is between
+// loading its sequence number and landing, then holds that turn until the
+// returned func is called. Without it, two transactions built at the same
+// time (say, two jobs settling together from the operator's account) get
+// the same sequence number and one of them never lands. Different accounts
+// do not wait for each other.
+func (c *Client) lockSource(ctx context.Context, address string) (func(), error) {
+	v, _ := c.sources.LoadOrStore(address, make(chan struct{}, 1))
+	turn := v.(chan struct{})
+	select {
+	case turn <- struct{}{}:
+		return func() { <-turn }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("waiting for account %s: %w", address, ctx.Err())
+	}
+}
+
 // submit simulates, assembles, signs, sends and waits for a transaction.
+// Transactions from one account go one at a time (see lockSource).
 func (c *Client) submit(ctx context.Context, src *keypair.Full, hf xdr.HostFunction) (TxResult, error) {
+	unlock, err := c.lockSource(ctx, src.Address())
+	if err != nil {
+		return TxResult{}, err
+	}
+	defer unlock()
 	tx, err := c.prepare(ctx, src.Address(), hf, 2*time.Minute)
 	if err != nil {
 		return TxResult{}, err

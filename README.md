@@ -294,8 +294,9 @@ Secrets are never logged or returned by the API, and `.env` is git-ignored.
 | Payment rules, all rejections | `internal/job`, `internal/service` (each rejection rule) | no |
 | Pause, timeout, stop, close retry, restart recovery, concurrency | `internal/service` with a test-only fake chain (`internal/fakechain`) | no |
 | HTTP API, error codes, SSE replay | `internal/api` | no |
+| One transaction in flight per account (no shared sequence numbers when jobs settle together) | `internal/chain` with a fake RPC that enforces the sequence rule | no |
 | Wallet open: build, sign, hash check, submit; recovery if the send times out | `internal/service`, `internal/api` | no |
-| Full cycle, wallet payer (open and close_start from the payer's own key), unfunded payer and foreign signature refused, payer close_start, restart mid-job, interrupted deploy | `make integration` | testnet |
+| Full cycle, wallet payer (open and close_start from the payer's own key), unfunded payer and foreign signature refused, payer close_start, three jobs stopped at once settle on the first attempt, restart mid-job, interrupted deploy | `make integration` | testnet |
 | Browser-less end-to-end | `make demo` / container demo | testnet |
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs gofmt, go vet,
