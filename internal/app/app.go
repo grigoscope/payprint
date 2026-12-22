@@ -190,7 +190,10 @@ func (d demoPayer) PayerCloseStart(ctx context.Context, jobID string) (string, e
 		return "", err
 	}
 	if j.ChannelID == "" {
-		return "", errors.New("job has no channel")
+		return "", fmt.Errorf("%w: job has no channel", service.ErrConflict)
+	}
+	if j.Terminal() {
+		return "", fmt.Errorf("%w: job is already closed", service.ErrConflict)
 	}
 	secret, err := d.st.FunderSecret(ctx, jobID)
 	if err != nil {

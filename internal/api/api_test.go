@@ -239,3 +239,23 @@ func TestModels(t *testing.T) {
 		t.Fatalf("%d %v", code, body)
 	}
 }
+
+func TestHTTPConflicts(t *testing.T) {
+	h := newHarness(t)
+	code, j := h.do("POST", "/jobs", map[string]string{"model": "cube"}, "Idempotency-Key", "k1")
+	if code != 201 {
+		t.Fatalf("create: %d %v", code, j)
+	}
+	// Same key, different request: refused, not silently answered with the old job.
+	if code, body := h.do("POST", "/jobs", map[string]string{"model": "vase"}, "Idempotency-Key", "k1"); code != 409 || body["code"] != "conflict" {
+		t.Errorf("idempotency key reuse: %d %v", code, body)
+	}
+	id := j["id"].(string)
+	if code, _ := h.do("POST", "/jobs/"+id+"/stop", nil); code != 200 {
+		t.Fatalf("stop: %d", code)
+	}
+	code, body := h.do("POST", "/jobs/"+id+"/channel", map[string]string{"commitment_key": strings.Repeat("ab", 32)})
+	if code != 409 || body["code"] != "conflict" || !strings.Contains(body["error"].(string), "closed") {
+		t.Errorf("channel on closed job: %d %v", code, body)
+	}
+}
