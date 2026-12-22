@@ -145,7 +145,13 @@ func TestHTTPFlow(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 		_, j = h.do("GET", "/jobs/"+id, nil)
 	}
-	if j["state"] != "closed" || j["reason"] != "client_stop" || num(j["paid"]) != second || num(j["remaining"]) != 36_000_000-second {
+	// Fair stop: 2 layers signed; if only layer 1 was printed when Stop came,
+	// the close settles on layer 1. Otherwise (0 or 2 printed) on the latest.
+	wantCharged := second
+	if num(j["printed_layers"]) == 1 {
+		wantCharged = first
+	}
+	if j["state"] != "closed" || j["reason"] != "client_stop" || num(j["paid"]) != second || num(j["charged"]) != wantCharged || num(j["remaining"]) != 36_000_000-wantCharged {
 		t.Fatalf("final %v", j)
 	}
 	if code, _ := h.do("POST", "/jobs/"+id+"/stop", nil); code != 200 {

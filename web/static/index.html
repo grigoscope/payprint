@@ -12,7 +12,7 @@
 <body>
   <header>
     <div class="brand">PayPrint <span class="tag">Stellar testnet</span></div>
-    <div class="sub">Remote 3D printing paid layer by layer through a one-way payment channel. Stop at any time; you pay only for signed layers, the rest of the deposit is refunded.</div>
+    <div class="sub">Remote 3D printing paid layer by layer through a one-way payment channel. Stop at any time; you pay only for printed layers, the rest of the deposit is refunded.</div>
   </header>
 
   <div id="banner" class="banner" hidden></div>
@@ -56,7 +56,8 @@
         <h2>Payment channel</h2>
         <dl class="stats">
           <dt>Deposit</dt><dd id="deposit">-</dd>
-          <dt>Paid (signed)</dt><dd id="paid">-</dd>
+          <dt>Signed</dt><dd id="paid">-</dd>
+          <dt>Operator gets</dt><dd id="charged">-</dd>
           <dt>Remaining / refund</dt><dd id="remaining">-</dd>
           <dt>Signed layers</dt><dd id="paidLayers">-</dd>
           <dt>Next commitment</dt><dd id="nextAmount">-</dd>

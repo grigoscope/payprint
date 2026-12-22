@@ -32,9 +32,12 @@ type env struct {
 	layer time.Duration
 }
 
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T) *env { return newEnvLayer(t, 5*time.Millisecond) }
+
+// newEnvLayer is newEnv with a chosen simulated layer time.
+func newEnvLayer(t *testing.T, layer time.Duration) *env {
 	t.Helper()
-	e := &env{t: t, db: filepath.Join(t.TempDir(), "payprint.db"), fake: fakechain.New(), layer: 5 * time.Millisecond}
+	e := &env{t: t, db: filepath.Join(t.TempDir(), "payprint.db"), fake: fakechain.New(), layer: layer}
 	e.pub, e.priv, _ = ed25519.GenerateKey(rand.Reader)
 	e.start()
 	t.Cleanup(e.stop)
@@ -528,5 +531,68 @@ func TestConcurrentPaymentsAcceptOnlyOne(t *testing.T) {
 	}
 	if fresh != 1 || e.get(j.ID).PaidLayers != 1 {
 		t.Fatalf("fresh %d paid %d", fresh, e.get(j.ID).PaidLayers)
+	}
+}
+
+// stopMidLayer pays two layers on a slow printer and stops while layer 2 is
+// printing. It returns the job right after the stop request.
+func stopMidLayer(t *testing.T, e *env, stop func(j *job.Job)) *job.Job {
+	t.Helper()
+	j := e.openJob()
+	e.payNext(j)
+	e.waitFor(j.ID, "layer 1 printed", func(j *job.Job) bool { return j.PrintedLayers == 1 })
+	e.payNext(j)
+	e.waitFor(j.ID, "layer 2 printing", func(j *job.Job) bool { return j.State == job.StatePrinting && j.PaidLayers == 2 })
+	stop(j)
+	return e.waitFor(j.ID, "closed", func(j *job.Job) bool { return j.State == job.StateClosed })
+}
+
+func TestStopMidLayerChargesOnlyPrintedLayers(t *testing.T) {
+	e := newEnvLayer(t, 400*time.Millisecond)
+	j := stopMidLayer(t, e, func(j *job.Job) {
+		if _, err := e.svc.Stop(context.Background(), j.ID); err != nil {
+			t.Fatal(err)
+		}
+	})
+	closes := e.fake.ClosesCopy()
+	if j.PrintedLayers != 1 || j.LastAmount != j.Cumulative(2) {
+		t.Fatalf("printed %d signed %d", j.PrintedLayers, j.LastAmount)
+	}
+	// The fake chain verifies the signature, so this also proves the close
+	// used the layer-1 signature with the layer-1 amount.
+	if len(closes) != 1 || closes[0].Amount != j.Cumulative(1) {
+		t.Fatalf("closes %+v, want one close for %d", closes, j.Cumulative(1))
+	}
+	if j.Charged() != j.Cumulative(1) || j.Refund() != j.Total()-j.Cumulative(1) {
+		t.Fatalf("charged %d refund %d", j.Charged(), j.Refund())
+	}
+}
+
+func TestPayerCloseStartMidLayerUsesLatestSignature(t *testing.T) {
+	e := newEnvLayer(t, 400*time.Millisecond)
+	j := stopMidLayer(t, e, func(j *job.Job) {
+		cur := e.get(j.ID)
+		if err := e.svc.OnPayerCloseStart(context.Background(), cur.ChannelID, 100, 220, "tx"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	closes := e.fake.ClosesCopy()
+	if len(closes) != 1 || closes[0].Amount != j.Cumulative(2) || j.Charged() != j.Cumulative(2) {
+		t.Fatalf("closes %+v charged %d, want %d", closes, j.Charged(), j.Cumulative(2))
+	}
+}
+
+func TestStopDuringFirstLayerChargesIt(t *testing.T) {
+	e := newEnvLayer(t, 400*time.Millisecond)
+	j := e.openJob()
+	e.payNext(j)
+	e.waitFor(j.ID, "layer 1 printing", func(j *job.Job) bool { return j.State == job.StatePrinting })
+	if _, err := e.svc.Stop(context.Background(), j.ID); err != nil {
+		t.Fatal(err)
+	}
+	j = e.waitFor(j.ID, "closed", func(j *job.Job) bool { return j.State == job.StateClosed })
+	closes := e.fake.ClosesCopy()
+	if j.PrintedLayers != 0 || len(closes) != 1 || closes[0].Amount != j.Cumulative(1) {
+		t.Fatalf("printed %d closes %+v", j.PrintedLayers, closes)
 	}
 }

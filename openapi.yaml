@@ -272,7 +272,8 @@ components:
         paid_layers: { type: integer }
         printed_layers: { type: integer }
         paid: { type: integer, format: int64, description: Latest accepted cumulative amount }
-        remaining: { type: integer, format: int64, description: Deposit minus paid; refunded at close }
+        charged: { type: integer, format: int64, description: "What the operator gets. Equals paid until a close starts; then the settled amount, which excludes a signed layer aborted by Stop" }
+        remaining: { type: integer, format: int64, description: Deposit minus charged; refunded at close }
         next_amount: { type: integer, format: int64, description: Amount the next payment must commit to; 0 if none accepted now }
         last_sig: { type: string }
         open_tx: { type: string }

@@ -95,7 +95,7 @@ function render() {
     $("layerNow").textContent = 0;
     $("layerTotal").textContent = q ? q.layers.length : 0;
     setBadge("idle");
-    for (const id of ["deposit", "paid", "remaining", "paidLayers", "nextAmount"]) $(id).textContent = "-";
+    for (const id of ["deposit", "paid", "charged", "remaining", "paidLayers", "nextAmount"]) $(id).textContent = "-";
     $("links").innerHTML = "";
     $("progressPaid").style.width = $("progressPrinted").style.width = "0";
     $("closeStartWarn").hidden = true;
@@ -106,6 +106,7 @@ function render() {
   setBadge(j.state, j.reason);
   $("deposit").innerHTML = fmt(j.deposit);
   $("paid").innerHTML = fmt(j.paid);
+  $("charged").innerHTML = fmt(j.charged ?? j.paid) + (j.charged < j.paid ? ' <small>(aborted layer not charged)</small>' : "");
   $("remaining").innerHTML = fmt(j.remaining);
   $("paidLayers").textContent = `${j.paid_layers} / ${j.layer_count}`;
   $("nextAmount").innerHTML = j.next_amount ? fmt(j.next_amount) : "-";
@@ -167,7 +168,7 @@ function describe(e) {
     case "resumed": return ["Payment received, resuming", "good"];
     case "recovered": return [`Server restarted; job restored (${d.paid_layers} paid, ${d.printed_layers} printed)`];
     case "close_start_detected": return [`Payer close_start seen at ledger ${d.ledger}; ${d.ledgers_left} ledgers to react`, "bad"];
-    case "stopping": return [`Stopping (${d.reason}): operator gets ${xlm(d.paid)}, refund ${xlm(d.refund)}`];
+    case "stopping": return [`Stopping (${d.reason}): operator gets ${xlm(d.paid)}, refund ${xlm(d.refund)}` + (d.signed > d.paid ? `; the aborted layer is not charged (${xlm(d.signed - d.paid)} stays with you)` : "")];
     case "close_failed": return [`Close attempt ${d.attempt} failed: ${d.error}`, "bad"];
     case "closed": return [d.tx ? `Channel closed: operator ${xlm(d.paid)}, payer refund ${xlm(d.refund)}` : `Closed: ${d.note || "no channel"}`, "good"];
     default: return [e.type];

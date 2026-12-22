@@ -345,9 +345,10 @@ func (s *Service) Stop(ctx context.Context, id string) (*job.Job, error) {
 func (s *Service) beginClose(j *job.Job, reason job.StopReason) []store.Event {
 	j.State, j.Reason = job.StateClosing, reason
 	j.WaitingSince = time.Time{}
+	j.CloseAmount, j.CloseSig = j.Settlement(reason)
 	return []store.Event{ev("stopping", map[string]any{
 		"reason": reason, "paid_layers": j.PaidLayers, "printed_layers": j.PrintedLayers,
-		"paid": j.LastAmount, "refund": j.Refund(),
+		"signed": j.LastAmount, "paid": j.Charged(), "refund": j.Refund(),
 	})}
 }
 
@@ -528,6 +529,12 @@ func (s *Service) printOne(ctx context.Context, id string, r *runner, l job.Laye
 		return ctx.Err() // server shutting down; layer will be reprinted after restart
 	}
 	_, uerr := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
+		if err == nil && j.State != job.StatePrinting {
+			// The stop won the race against the end of this layer. The close
+			// already settled on the layers printed before it, so this one
+			// counts as aborted too.
+			err = errors.New("stopped")
+		}
 		if err != nil {
 			return []store.Event{ev("layer_aborted", map[string]any{"layer": l.Index, "error": err.Error()})}, nil
 		}
@@ -586,7 +593,11 @@ func (s *Service) closeLoop(id string) {
 			}
 			return
 		}
-		res, cerr := s.channels.Close(ctx, j.ChannelID, j.LastAmount, j.LastSig)
+		amount, sig := j.CloseAmount, j.CloseSig
+		if amount == 0 {
+			amount, sig = j.LastAmount, j.LastSig // job saved before CloseAmount existed
+		}
+		res, cerr := s.channels.Close(ctx, j.ChannelID, amount, sig)
 		if ctx.Err() != nil {
 			return
 		}
@@ -600,13 +611,13 @@ func (s *Service) closeLoop(id string) {
 				return []store.Event{ev("close_failed", map[string]any{"attempt": j.CloseAttempts, "error": cerr.Error(), "retry_in_ms": delay.Milliseconds()})}, nil
 			}
 			j.State, j.CloseTx, j.LastError = job.StateClosed, res.TxHash, ""
-			return []store.Event{ev("closed", map[string]any{"reason": j.Reason, "tx": res.TxHash, "paid": j.LastAmount, "refund": j.Refund(), "paid_layers": j.PaidLayers, "printed_layers": j.PrintedLayers})}, nil
+			return []store.Event{ev("closed", map[string]any{"reason": j.Reason, "tx": res.TxHash, "paid": amount, "signed": j.LastAmount, "refund": j.Total() - amount, "paid_layers": j.PaidLayers, "printed_layers": j.PrintedLayers})}, nil
 		})
 		if err != nil {
 			s.log.Error("close: save", "job", id, "err", err)
 		}
 		if cerr == nil {
-			s.log.Info("channel closed", "job", id, "tx", res.TxHash, "amount", j.LastAmount)
+			s.log.Info("channel closed", "job", id, "tx", res.TxHash, "amount", amount)
 			return
 		}
 		s.log.Warn("close failed, retrying", "job", id, "err", cerr, "in", delay)

@@ -47,7 +47,8 @@ type Job struct {
 	Recipient     string `json:"recipient"`
 	PaidLayers    int    `json:"paid_layers"`
 	PrintedLayers int    `json:"printed_layers"`
-	Paid          int64  `json:"paid"`
+	Paid          int64  `json:"paid"`    // signed
+	Charged       int64  `json:"charged"` // settled for the operator
 	Remaining     int64  `json:"remaining"`
 	NextAmount    int64  `json:"next_amount"`
 	OpenTx        string `json:"open_tx"`
@@ -187,15 +188,17 @@ func (c *Client) logf(format string, args ...any) { fmt.Fprintf(c.Out, format+"\
 // Result of one scenario.
 type Result struct {
 	Name, JobID, Channel, OpenTx, CloseTx, CloseStartTx, Reason string
-	Paid, Refund, Withdrawn, ChannelBalance                     int64
+	Signed, Paid, Refund, Withdrawn, ChannelBalance             int64
 }
 
 // Explorer is the testnet explorer base URL.
 const Explorer = "https://stellar.expert/explorer/testnet"
 
-// StopAfterLayers: pay and print n layers, then stop (defect) and close.
+// StopAfterLayers: pay and print n layers, sign layer n+1, and press Stop
+// (defect) while it prints. The operator closes with the layer-n signature:
+// the aborted layer is not charged.
 func StopAfterLayers(ctx context.Context, c *Client, ch *chain.Client, recipient string, n int) (Result, error) {
-	res := Result{Name: fmt.Sprintf("client stops after %d layers", n)}
+	res := Result{Name: fmt.Sprintf("client stops during layer %d", n+1)}
 	j, err := c.openJob(ctx, &res)
 	if err != nil {
 		return res, err
@@ -209,11 +212,19 @@ func StopAfterLayers(ctx context.Context, c *Client, ch *chain.Client, recipient
 			return res, err
 		}
 	}
-	c.logf("  stop (defect) after %d/%d layers", n, j.LayerCount)
+	if j, err = c.PayNext(ctx, j); err != nil {
+		return res, fmt.Errorf("pay layer %d: %w", n+1, err)
+	}
+	c.logf("  signed layer %2d: cumulative %d stroops; it starts printing", n+1, j.Paid)
+	c.logf("  stop (defect) during layer %d/%d", n+1, j.LayerCount)
 	if _, err := c.Stop(ctx, j.ID); err != nil {
 		return res, err
 	}
-	return c.finish(ctx, ch, recipient, j.ID, &res)
+	r, err := c.finish(ctx, ch, recipient, j.ID, &res)
+	if err == nil && r.Paid >= r.Signed {
+		err = fmt.Errorf("aborted layer was charged: paid %d, signed %d", r.Paid, r.Signed)
+	}
+	return r, err
 }
 
 // PayerCloseStart: pay n layers, then the payer calls close_start; the
@@ -264,8 +275,8 @@ func (c *Client) finish(ctx context.Context, ch *chain.Client, recipient, id str
 	if err != nil {
 		return *res, err
 	}
-	res.CloseTx, res.Reason, res.Paid, res.Refund = j.CloseTx, j.Reason, j.Paid, j.Remaining
-	c.logf("  closed (%s): operator paid %d, payer refunded %d", j.Reason, j.Paid, j.Remaining)
+	res.CloseTx, res.Reason, res.Signed, res.Paid, res.Refund = j.CloseTx, j.Reason, j.Paid, j.Charged, j.Remaining
+	c.logf("  closed (%s): signed %d, operator paid %d, payer refunded %d", j.Reason, j.Paid, j.Charged, j.Remaining)
 	c.logf("  close tx %s", j.CloseTx)
 	if ch == nil {
 		return *res, nil
