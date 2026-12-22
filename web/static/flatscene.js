@@ -69,8 +69,10 @@ export class FlatScene {
         ctx.strokeRect(cx - outer / 2, y, outer, lh);
       }
     });
-    ctx.fillStyle = "#9aa3b2";
-    ctx.font = "12px system-ui";
-    ctx.fillText("2D view (WebGL unavailable)", 12, h - 10);
+    ctx.fillStyle = "#5d6678";
+    ctx.font = "11px system-ui";
+    ctx.textAlign = "right";
+    ctx.fillText("2D view (WebGL unavailable)", w - 14, h - 16);
+    ctx.textAlign = "left";
   }
 }

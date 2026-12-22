@@ -10,7 +10,7 @@ thirty.
 
 Built for **Stellar Hacks: Full Orbit**. Runs on **Stellar testnet only**.
 
-![PayPrint 3D view: printed layers of the vase are solid, unpaid layers are a wireframe ghost](docs/img/vase-3d.png)
+![PayPrint UI: a vase paused after 2 of 30 layers because the next layer was not signed; printed layers are solid, unpaid layers are a wireframe; the panel shows what the operator gets and what goes back to the customer](docs/img/vase-3d.png)
 
 ## Who it is for and why
 
@@ -46,7 +46,7 @@ docker compose up
 ```
 
 The first start builds the image (a minute or two) and creates the operator account on
-testnet. Then open **http://localhost:8080**, pick a model and press **Start**. If port
+testnet. Then open **http://localhost:8080**, pick a model and press **Deposit and start printing**. If port
 8080 is taken, use `PAYPRINT_PORT=8090 docker compose up` and open that port instead.
 
 **Who pays the deposit.** Two options in the UI:
@@ -55,7 +55,7 @@ testnet. Then open **http://localhost:8080**, pick a model and press **Start**. 
   account with friendbot and deploys the channel from it.
 * **My wallet**: install the [Varial](https://github.com/stellar/freighter) browser wallet
   (formerly Freighter), switch it to **Testnet**, press **Connect wallet**, then
-  **Fund with testnet friendbot** if the account is new. On **Start** the server builds
+  **Fund with friendbot** if the account is new. On **Sign deposit in wallet and start** the server builds
   the channel deploy transaction with your account as the source, Varial shows it and
   you sign it; the server checks it is exactly the transaction it built and submits
   it. Your account key never leaves the wallet. `close_start` is also signed in the
@@ -78,7 +78,7 @@ docker compose run --rm --entrypoint demo payprint
 (same as `make demo-docker`), or with Go 1.27+ installed: `make demo`. The demo takes about a minute. It runs
 two scenarios:
 
-1. Four layers are printed, the customer signs layer 5, and presses **Stop (defect)**
+1. Four layers are printed, the customer signs layer 5, and presses **Stop: defect spotted**
    while it prints. The channel is closed with the layer-4 signature: the operator
    receives 4 layers' worth, and the aborted layer 5 and the rest go back to the
    customer.
@@ -119,7 +119,7 @@ Other commands:
 | No 3D view, a flat profile instead | WebGL is unavailable in this browser; the 2D fallback shows the same state |
 | "No Varial / Freighter wallet extension found" | Install the extension and reload, or use the demo payer |
 | "The wallet is on PUBLIC; switch it to Testnet" | In Varial choose the Testnet network, then connect again |
-| "payer account does not exist on testnet yet" | Press **Fund with testnet friendbot** |
+| "payer account does not exist on testnet yet" | Press **Fund with friendbot** |
 
 ## What happens on-chain
 
@@ -315,7 +315,7 @@ real Varial extension was not driven by automation.
 
 ![Wallet mode: the deposit was signed in the wallet; the channel's funder is the connected account](docs/img/ui-wallet.png)
 
-![Full page after Stop (defect) during layer 5 of 20: 4 layers printed (gold, the last one marked red), 5 signed; the aborted layer is not charged, so the operator gets 0.72 XLM and 2.88 XLM is refunded; unpaid layers are a wireframe](docs/img/ui-3d-stopped.png)
+![Full page after Stop during layer 5 of 20: 4 layers printed (gold, the last one marked red), 5 signed; the aborted layer is not charged, so the operator gets 0.72 XLM and 2.88 XLM is refunded; unpaid layers are a wireframe](docs/img/ui-3d-stopped.png)
 
 ## Limitations and what is mocked
 

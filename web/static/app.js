@@ -36,6 +36,7 @@ try {
   console.warn("3D view unavailable, using 2D fallback:", e);
   $("scene").innerHTML = "";
   scene = new FlatScene($("scene"));
+  document.querySelector(".drag-hint")?.remove();
 }
 
 // ---------- formatting (integers only) ----------
@@ -46,7 +47,7 @@ function xlm(stroops) {
   const whole = v / STROOPS, frac = (v % STROOPS).toString().padStart(7, "0").replace(/0+$/, "");
   return `${whole}${frac ? "." + frac : ""} XLM`;
 }
-const fmt = (s) => `${xlm(s)} <small class="muted">(${Number(s).toLocaleString("en-US")} stroops)</small>`;
+const fmt = (s) => `${xlm(s)}<small>${Number(s).toLocaleString("en-US")} stroops</small>`;
 const short = (h) => (h ? `${h.slice(0, 8)}…${h.slice(-6)}` : "");
 
 // ---------- API ----------
@@ -90,11 +91,18 @@ function render() {
   const busy = state.busy;
   const walletMode = payerMode() === "wallet";
   $("startBtn").disabled = busy || !info || !!(j && j.state !== "closed") || state.watchOnly || (walletMode && !state.wallet);
-  $("startBtn").hidden = !!(j && j.state === "closed");
-  $("newBtn").hidden = !(j && j.state === "closed");
+  $("startBtn").hidden = !!j;
+  $("startBtn").textContent = walletMode && !state.wallet ? "Connect a wallet to start" : walletMode ? "Sign deposit in wallet and start" : "Deposit and start printing";
+  $("newBtn").hidden = !(j && j.state === "closed") || state.watchOnly;
+  $("stopBtn").hidden = !j || !STOPPABLE.includes(j.state);
   $("stopBtn").disabled = busy || !j || !STOPPABLE.includes(j.state) || state.watchOnly;
   const locked = busy || !!(j && j.state !== "closed") || state.watchOnly;
   $("model").disabled = locked;
+  for (const b of document.querySelectorAll("#modelCards button")) {
+    b.disabled = locked;
+    b.classList.toggle("on", b.dataset.model === $("model").value);
+    b.setAttribute("aria-checked", String(b.dataset.model === $("model").value));
+  }
   $("payerBox").hidden = !(info && info.wallet);
   for (const r of document.querySelectorAll('input[name="payer"]')) {
     r.disabled = locked;
@@ -103,6 +111,7 @@ function render() {
   $("walletBox").hidden = !walletMode;
   $("connectBtn").hidden = locked && !!state.wallet;
   $("connectBtn").disabled = busy;
+  $("connectBtn").textContent = state.wallet ? "Switch account" : "Connect wallet";
   $("fundBtn").hidden = !state.wallet || locked;
   $("fundBtn").disabled = busy;
   $("walletStatus").innerHTML = state.wallet
@@ -130,7 +139,7 @@ function render() {
   setBadge(j.state, j.reason);
   $("deposit").innerHTML = fmt(j.deposit);
   $("paid").innerHTML = fmt(j.paid);
-  $("charged").innerHTML = fmt(j.charged ?? j.paid) + (j.charged < j.paid ? ' <small>(aborted layer not charged)</small>' : "");
+  $("charged").innerHTML = fmt(j.charged ?? j.paid) + (j.charged < j.paid ? "<small>aborted layer not charged</small>" : "");
   $("remaining").innerHTML = fmt(j.remaining);
   $("paidLayers").textContent = `${j.paid_layers} / ${j.layer_count}`;
   $("nextAmount").innerHTML = j.next_amount ? fmt(j.next_amount) : "-";
@@ -443,12 +452,33 @@ function newOrder() {
   render();
 }
 
+/** Model picker: one card per model, backed by the hidden #model select. */
+function buildModelCards() {
+  const box = $("modelCards");
+  box.innerHTML = "";
+  for (const opt of $("model").options) {
+    const q = state.models[opt.value];
+    if (!q) continue;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "choice";
+    b.dataset.model = opt.value;
+    b.setAttribute("role", "radio");
+    b.innerHTML = `<b>${escapeHtml(opt.textContent)}</b><small>${q.layers.length} layers</small><span class="price">${xlm(q.deposit)}</span>`;
+    b.addEventListener("click", () => {
+      $("model").value = opt.value;
+      $("model").dispatchEvent(new Event("change"));
+    });
+    box.append(b);
+  }
+}
+
 function showQuote() {
   const q = state.models[$("model").value];
   if (!q) return;
   if (!state.job) scene.setLayers(q.layers);
   const first = q.layers[0].price;
-  $("quote").innerHTML = `<b>${q.layers.length}</b> layers · <b>${xlm(q.deposit)}</b> total · first layer ${xlm(first)}. The full price is deposited; unused funds come back when you stop.`;
+  $("quote").innerHTML = `First layer <b>${xlm(first)}</b>. The full price <b>${xlm(q.deposit)}</b> is deposited; whatever is not printed comes back when you stop.`;
   render();
 }
 
@@ -530,6 +560,7 @@ async function init() {
     $("operator").textContent = h.info.recipient || "-";
     const m = await api("GET", "/models");
     for (const q of m.models) state.models[q.model] = q;
+    buildModelCards();
   } catch (e) {
     banner(`Server not available: ${escapeHtml(e.message)}`);
     return;
