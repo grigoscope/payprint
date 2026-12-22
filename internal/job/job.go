@@ -13,13 +13,14 @@ import (
 type State string
 
 const (
-	StateNew      State = "new"      // priced, no channel yet
-	StateOpening  State = "opening"  // channel deploy in flight
-	StateReady    State = "ready"    // channel open, waiting for the first payment
-	StatePrinting State = "printing" // printing or waiting briefly for the next payment
-	StatePaused   State = "paused"   // no payment for PauseAfter
-	StateClosing  State = "closing"  // close tx in flight (or being retried)
-	StateClosed   State = "closed"   // terminal
+	StateNew      State = "new"                // priced, no channel yet
+	StateSigning  State = "awaiting_signature" // deploy tx built, waiting for the payer's wallet to sign it
+	StateOpening  State = "opening"            // channel deploy in flight
+	StateReady    State = "ready"              // channel open, waiting for the first payment
+	StatePrinting State = "printing"           // printing or waiting briefly for the next payment
+	StatePaused   State = "paused"             // no payment for PauseAfter
+	StateClosing  State = "closing"            // close tx in flight (or being retried)
+	StateClosed   State = "closed"             // terminal
 )
 
 // StopReason says why printing ended.
@@ -49,6 +50,12 @@ type Job struct {
 	OpenTx              string `json:"open_tx,omitempty"`
 	RefundWaitingPeriod uint32 `json:"refund_waiting_period,omitempty"`
 	OpenLedger          uint32 `json:"open_ledger,omitempty"`
+
+	// Wallet open: the unsigned deploy transaction waiting for the payer's
+	// signature, and the channel it will create.
+	PendingTx      string `json:"pending_tx,omitempty"`
+	PendingTxHash  string `json:"pending_tx_hash,omitempty"`
+	PendingChannel string `json:"pending_channel,omitempty"`
 
 	// Payments: the latest accepted commitment. Amount is cumulative.
 	PaidLayers int    `json:"paid_layers"`

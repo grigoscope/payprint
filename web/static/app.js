@@ -2,9 +2,11 @@
 import { FlatScene } from "./flatscene.js";
 import { networkId, signCommitment, selfTest, ed25519Supported } from "./commitment.js";
 import { createKey, loadKey } from "./keystore.js";
+import { connectWallet, signInWallet } from "./wallet.js";
 
 const $ = (id) => document.getElementById(id);
 const ACTIVE = ["ready", "printing", "paused"];
+const STOPPABLE = [...ACTIVE, "awaiting_signature"];
 const CURRENT_KEY = "payprint.currentJob";
 
 const state = {
@@ -19,7 +21,11 @@ const state = {
   printingIndex: 0,
   events: null,
   busy: false,
+  wallet: null,     // connected wallet account (G...), if any
+  jobPayer: null,   // wallet account that funds the current job; null: demo payer
 };
+
+const payerMode = () => document.querySelector('input[name="payer"]:checked')?.value || "demo";
 
 // Three.js view; falls back to a 2D profile if WebGL is unavailable.
 let scene;
@@ -82,13 +88,31 @@ function render() {
   const j = state.job;
   const info = state.info;
   const busy = state.busy;
-  $("startBtn").disabled = busy || !info || !!(j && j.state !== "closed") || state.watchOnly;
+  const walletMode = payerMode() === "wallet";
+  $("startBtn").disabled = busy || !info || !!(j && j.state !== "closed") || state.watchOnly || (walletMode && !state.wallet);
   $("startBtn").hidden = !!(j && j.state === "closed");
   $("newBtn").hidden = !(j && j.state === "closed");
-  $("stopBtn").disabled = busy || !j || !ACTIVE.includes(j.state) || state.watchOnly;
-  $("model").disabled = busy || !!(j && j.state !== "closed");
-  $("closeStartBtn").disabled = busy || !j || !ACTIVE.includes(j.state) || state.watchOnly;
-  $("demoBox").hidden = !(info && info.demo);
+  $("stopBtn").disabled = busy || !j || !STOPPABLE.includes(j.state) || state.watchOnly;
+  const locked = busy || !!(j && j.state !== "closed") || state.watchOnly;
+  $("model").disabled = locked;
+  $("payerBox").hidden = !(info && info.wallet);
+  for (const r of document.querySelectorAll('input[name="payer"]')) {
+    r.disabled = locked;
+    r.closest("label").hidden = locked && !r.checked; // disabled radios all look alike: show only the chosen one
+  }
+  $("walletBox").hidden = !walletMode;
+  $("connectBtn").hidden = locked && !!state.wallet;
+  $("connectBtn").disabled = busy;
+  $("fundBtn").hidden = !state.wallet || locked;
+  $("fundBtn").disabled = busy;
+  $("walletStatus").innerHTML = state.wallet
+    ? `Connected: <code>${state.wallet}</code>. The deposit comes from this account; it needs the deposit plus about 1 XLM for fees and reserves.`
+    : "Not connected. Install Varial (formerly Freighter), switch it to Testnet, then connect.";
+  // close_start: from the wallet that funded the job, or the demo payer.
+  const canCloseStart = state.jobPayer ? state.wallet === state.jobPayer : !!info?.demo;
+  $("closeStartBtn").disabled = busy || !j || !ACTIVE.includes(j.state) || state.watchOnly || !canCloseStart;
+  $("demoBox").hidden = !(info && (info.demo || state.jobPayer));
+  $("closeStartBtn").textContent = state.jobPayer ? "Sign close_start in my wallet" : "Demo: payer calls close_start";
 
   if (!j) {
     const q = state.models[$("model").value];
@@ -156,7 +180,8 @@ function describe(e) {
   const d = e.data || {};
   switch (e.type) {
     case "job_created": return [`Order created: ${d.model}, ${d.layers} layers, price ${xlm(d.total)}`];
-    case "channel_opening": return [`Opening payment channel, deposit ${xlm(d.deposit)}...`];
+    case "awaiting_signature": return [`Deposit transaction prepared for ${short(d.payer)}; waiting for the wallet signature`];
+    case "channel_opening": return [`Opening payment channel, deposit ${xlm(d.deposit)}${d.payer ? " from the payer's wallet" : ""}...`];
     case "channel_opened": return [`Channel open ${short(d.channel_id)}, deposit ${xlm(d.deposit)}`, "good"];
     case "open_failed": return [`Channel open failed: ${d.error}`, "bad"];
     case "payment_accepted": return [`Signed layer ${d.layer}: +${xlm(d.price)}, cumulative ${xlm(d.amount)}`, "good"];
@@ -211,7 +236,7 @@ function subscribe(jobId) {
   es.onopen = () => { $("live").textContent = "live"; $("live").className = "live on"; };
   es.onerror = () => { $("live").textContent = "reconnecting..."; $("live").className = "live"; };
   es.onmessage = () => {};
-  const types = ["job_created", "channel_opening", "channel_opened", "open_failed", "payment_accepted", "payment_rejected", "layer_started",
+  const types = ["job_created", "awaiting_signature", "channel_opening", "channel_opened", "open_failed", "payment_accepted", "payment_rejected", "layer_started",
     "layer_printed", "layer_aborted", "paused", "resumed", "recovered", "close_start_detected", "stopping", "close_failed", "closed"];
   for (const t of types) {
     es.addEventListener(t, (m) => {
@@ -268,14 +293,19 @@ async function start() {
     const job = await api("POST", "/jobs", { model });
     state.job = job;
     state.quote = job.layers.map((l) => ({ index: l.index, cumulative: l.cumulative }));
-    localStorage.setItem(CURRENT_KEY, JSON.stringify({ id: job.id, quote: state.quote }));
+    state.jobPayer = payerMode() === "wallet" ? state.wallet : null;
+    localStorage.setItem(CURRENT_KEY, JSON.stringify({ id: job.id, quote: state.quote, payer: state.jobPayer }));
     scene.setLayers(job.layers);
     subscribe(job.id);
     state.key = await createKey(job.id);
     render();
-    banner('<span class="spinner"></span>Deploying the payment channel on Stellar testnet and depositing the full price. This usually takes 10-30 s...', "info");
-    state.job = await api("POST", `/jobs/${job.id}/channel`, { commitment_key: state.key.publicHex });
-    banner(null);
+    if (state.jobPayer) {
+      await openFromWallet();
+    } else {
+      banner('<span class="spinner"></span>Deploying the payment channel on Stellar testnet and depositing the full price. This usually takes 10-30 s...', "info");
+      state.job = await api("POST", `/jobs/${job.id}/channel`, { commitment_key: state.key.publicHex });
+      banner(null);
+    }
   } catch (e) {
     const retry = state.job && state.job.state !== "closed";
     banner(`Could not start: ${escapeHtml(e.message)}${retry ? ' <button id="retryOpen">Retry opening the channel</button>' : ""}`);
@@ -286,7 +316,41 @@ async function start() {
   }
 }
 
+/**
+ * Wallet open: the server builds the channel deploy transaction with the
+ * payer's account as source, the wallet signs it, the server checks it is
+ * the same transaction and submits it.
+ */
+async function openFromWallet() {
+  const j = state.job;
+  if (state.wallet !== state.jobPayer) throw new Error(`Connect the wallet ${short(state.jobPayer)} that pays for this order.`);
+  banner('<span class="spinner"></span>Preparing the deposit transaction...', "info");
+  state.job = await api("POST", `/jobs/${j.id}/channel`, { commitment_key: state.key.publicHex, payer: state.jobPayer });
+  const tx = state.job.wallet_tx;
+  if (!tx) throw new Error(`Server returned no transaction to sign (state ${state.job.state}).`);
+  render();
+  banner(`<span class="spinner"></span>Approve the deposit of ${xlm(state.job.deposit)} in your wallet. It deploys channel ${short(tx.channel_id)} with ${short(state.info.recipient)} as the recipient.`, "info");
+  const signed = await signInWallet(tx, state.jobPayer);
+  banner('<span class="spinner"></span>Submitting the signed deposit to Stellar testnet. This usually takes 10-30 s...', "info");
+  state.job = await api("POST", `/jobs/${j.id}/channel/submit`, { signed_tx: signed });
+  banner(null);
+}
+
 async function retryOpen() {
+  if (state.jobPayer) {
+    state.busy = true;
+    render();
+    try {
+      await openFromWallet();
+    } catch (e) {
+      banner(`Deposit not made: ${escapeHtml(e.message)} <button id="retryOpen">Sign the deposit again</button>`);
+      $("retryOpen")?.addEventListener("click", retryOpen);
+    } finally {
+      state.busy = false;
+      await refresh();
+    }
+    return;
+  }
   state.busy = true;
   banner('<span class="spinner"></span>Retrying channel open on testnet...', "info");
   try {
@@ -317,9 +381,18 @@ async function stop() {
 async function payerCloseStart() {
   state.busy = true;
   render();
-  banner('<span class="spinner"></span>Demo payer is calling close_start on testnet...', "info");
   try {
-    const r = await api("POST", `/demo/jobs/${state.job.id}/payer-close-start`);
+    let r;
+    if (state.jobPayer) {
+      banner('<span class="spinner"></span>Approve close_start in your wallet...', "info");
+      const tx = await api("POST", `/jobs/${state.job.id}/payer-tx`, { function: "close_start" });
+      const signed = await signInWallet(tx, state.jobPayer);
+      banner('<span class="spinner"></span>Submitting close_start to testnet...', "info");
+      r = await api("POST", `/jobs/${state.job.id}/payer-tx/submit`, { signed_tx: signed });
+    } else {
+      banner('<span class="spinner"></span>Demo payer is calling close_start on testnet...', "info");
+      r = await api("POST", `/demo/jobs/${state.job.id}/payer-close-start`);
+    }
     banner(`Payer close_start submitted: <a target="_blank" rel="noopener" href="${state.info.explorer}/tx/${r.tx}">${short(r.tx)}</a>. Waiting for the operator's watcher...`, "info");
   } catch (e) {
     banner(`close_start failed: ${escapeHtml(e.message)}`);
@@ -329,10 +402,40 @@ async function payerCloseStart() {
   }
 }
 
+async function connect() {
+  state.busy = true;
+  render();
+  try {
+    state.wallet = await connectWallet(state.info.network_passphrase);
+    banner(null);
+  } catch (e) {
+    state.wallet = null;
+    banner(`Wallet: ${escapeHtml(e.message)}`);
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function fund() {
+  state.busy = true;
+  render();
+  banner('<span class="spinner"></span>Asking friendbot to fund your testnet account...', "info");
+  try {
+    await api("POST", "/testnet/fund", { address: state.wallet });
+    banner("Testnet account funded (friendbot gives 10,000 test XLM to new accounts).", "info");
+  } catch (e) {
+    banner(`Funding failed: ${escapeHtml(e.message)}`);
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
 function newOrder() {
   if (state.events) state.events.close();
   localStorage.removeItem(CURRENT_KEY);
-  Object.assign(state, { job: null, quote: null, key: null, lastSigned: 0, printingIndex: 0 });
+  Object.assign(state, { job: null, quote: null, key: null, jobPayer: null, lastSigned: 0, printingIndex: 0 });
   $("events").innerHTML = "";
   $("live").textContent = "offline";
   banner(null);
@@ -375,7 +478,15 @@ async function resume() {
     state.job = job;
     state.quote = saved.quote;
     state.key = await loadKey(job.id);
+    state.jobPayer = saved.payer || null;
     state.lastSigned = job.paid;
+    if (state.jobPayer) {
+      document.querySelector('input[name="payer"][value="wallet"]').checked = true;
+      if (job.state === "awaiting_signature") {
+        banner(`This order waits for the deposit from ${short(state.jobPayer)}. <button id="retryOpen">Connect and sign the deposit</button>`, "info");
+        $("retryOpen")?.addEventListener("click", async () => { await connect(); if (state.wallet) retryOpen(); });
+      }
+    }
     $("model").value = job.model;
     showQuote();
     scene.setLayers(job.layers);
@@ -398,6 +509,9 @@ async function init() {
   $("stopBtn").addEventListener("click", stop);
   $("newBtn").addEventListener("click", newOrder);
   $("closeStartBtn").addEventListener("click", payerCloseStart);
+  $("connectBtn").addEventListener("click", connect);
+  $("fundBtn").addEventListener("click", fund);
+  for (const r of document.querySelectorAll('input[name="payer"]')) r.addEventListener("change", render);
   $("model").addEventListener("change", showQuote);
   $("autopay").addEventListener("change", () => { render(); maybePay(); });
 

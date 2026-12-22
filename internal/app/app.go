@@ -141,6 +141,7 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 	if cfg.DemoEndpoints {
 		h.EnableDemo(demoPayer{st: st, svc: svc, b: backend})
 	}
+	h.EnableWallet(walletTools{st: st, svc: svc, b: backend}, backend.Passphrase())
 	wctx, stop := context.WithCancel(context.Background())
 	a := &App{Handler: h, Service: svc, Backend: backend, Store: st, Chain: c, stop: stop, done: make(chan struct{})}
 	go func() {
@@ -199,5 +200,54 @@ func (d demoPayer) PayerCloseStart(ctx context.Context, jobID string) (string, e
 	if err != nil {
 		return "", err
 	}
+	if secret == "" {
+		return "", fmt.Errorf("%w: this channel was opened from the payer's wallet; call close_start from the wallet (POST /jobs/{id}/payer-tx)", service.ErrConflict)
+	}
 	return d.b.PayerCloseStart(ctx, j.ChannelID, secret)
+}
+
+// walletTools implements api.WalletTools: friendbot funding for wallet
+// accounts, and payer-side channel calls built here and signed in the
+// payer's wallet. The server never sees the payer's key.
+type walletTools struct {
+	st  *store.Store
+	svc *service.Service
+	b   *testnet.Backend
+}
+
+const kvPayerTx = "pending_payer_tx:"
+
+func (w walletTools) Fund(ctx context.Context, address string) error { return w.b.Fund(ctx, address) }
+
+func (w walletTools) PreparePayerCall(ctx context.Context, jobID, fn string) (api.WalletTx, error) {
+	j, err := w.svc.Get(ctx, jobID)
+	if err != nil {
+		return api.WalletTx{}, err
+	}
+	if !testnet.PayerFunctions[fn] {
+		return api.WalletTx{}, fmt.Errorf("%w: function must be close_start or refund", service.ErrConflict)
+	}
+	if j.ChannelID == "" || j.Funder == "" {
+		return api.WalletTx{}, fmt.Errorf("%w: job has no channel", service.ErrConflict)
+	}
+	tx, err := w.b.PreparePayerCall(ctx, j.Funder, j.ChannelID, fn)
+	if err != nil {
+		return api.WalletTx{}, err
+	}
+	// Only this transaction may be submitted for the job.
+	if err := w.st.SetKV(ctx, kvPayerTx+jobID, tx.Hash); err != nil {
+		return api.WalletTx{}, err
+	}
+	return api.WalletTx{XDR: tx.XDR, Hash: tx.Hash, NetworkPassphrase: w.b.Passphrase(), ChannelID: j.ChannelID}, nil
+}
+
+func (w walletTools) SubmitPayerCall(ctx context.Context, jobID, signedTx string) (string, error) {
+	hash, err := w.st.GetKV(ctx, kvPayerTx+jobID)
+	if errors.Is(err, store.ErrNotFound) {
+		return "", fmt.Errorf("%w: no payer transaction was prepared for this job", service.ErrConflict)
+	}
+	if err != nil {
+		return "", err
+	}
+	return w.b.SubmitSigned(ctx, signedTx, hash)
 }

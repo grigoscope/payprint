@@ -596,3 +596,118 @@ func TestStopDuringFirstLayerChargesIt(t *testing.T) {
 		t.Fatalf("printed %d closes %+v", j.PrintedLayers, closes)
 	}
 }
+
+// openWalletJob runs the wallet flow: prepare, "sign" in the fake wallet,
+// submit.
+func (e *env) openWalletJob(payer string) *job.Job {
+	e.t.Helper()
+	ctx := context.Background()
+	j, _, err := e.svc.CreateJob(ctx, "cube", "")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	j, err = e.svc.PrepareWalletOpen(ctx, j.ID, e.key(), payer)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if j.State != job.StateSigning || j.PendingTx == "" || j.ChannelID != "" {
+		e.t.Fatalf("after prepare: state %s pending %q channel %q", j.State, j.PendingTx, j.ChannelID)
+	}
+	j, err = e.svc.SubmitWalletOpen(ctx, j.ID, fakechain.SignFake(j.PendingTx))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return j
+}
+
+func TestWalletOpenThenPayAndStop(t *testing.T) {
+	e := newEnv(t)
+	j := e.openWalletJob("GPAYER")
+	if j.State != job.StateReady || j.Funder != "GPAYER" || j.ChannelID == "" || j.PendingTx != "" {
+		t.Fatalf("after submit: %+v", j)
+	}
+	if fs, _ := e.st.FunderSecret(context.Background(), j.ID); fs != "" {
+		t.Fatal("a wallet job must not store a payer secret")
+	}
+	e.payNext(j)
+	e.waitFor(j.ID, "printed", func(j *job.Job) bool { return j.PrintedLayers == 1 })
+	if _, err := e.svc.Stop(context.Background(), j.ID); err != nil {
+		t.Fatal(err)
+	}
+	j = e.waitFor(j.ID, "closed", func(j *job.Job) bool { return j.State == job.StateClosed })
+	if closes := e.fake.ClosesCopy(); len(closes) != 1 || closes[0].Amount != j.Cumulative(1) {
+		t.Fatalf("closes %+v", closes)
+	}
+}
+
+func TestWalletSubmitRejectsOtherTransaction(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	j, _, _ := e.svc.CreateJob(ctx, "cube", "")
+	j, err := e.svc.PrepareWalletOpen(ctx, j.ID, e.key(), "GPAYER")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.SubmitWalletOpen(ctx, j.ID, "signed:something-else"); !errors.Is(err, chain.ErrBadSignedTx) {
+		t.Fatalf("got %v, want ErrBadSignedTx", err)
+	}
+	// Back to waiting for a signature, so the right transaction still works.
+	if got := e.get(j.ID); got.State != job.StateSigning || got.LastError == "" {
+		t.Fatalf("after bad submit: state %s err %q", got.State, got.LastError)
+	}
+	if j, err = e.svc.SubmitWalletOpen(ctx, j.ID, fakechain.SignFake(j.PendingTx)); err != nil || j.State != job.StateReady {
+		t.Fatalf("good submit: %v %v", err, j)
+	}
+	// Submitting again is a no-op.
+	if again, err := e.svc.SubmitWalletOpen(ctx, j.ID, fakechain.SignFake("x")); err != nil || again.ChannelID != j.ChannelID {
+		t.Fatalf("resubmit: %v", err)
+	}
+}
+
+func TestWalletPrepareRules(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	j, _, _ := e.svc.CreateJob(ctx, "cube", "")
+	if _, err := e.svc.PrepareWalletOpen(ctx, j.ID, e.key(), "GUNFUNDED"); !errors.Is(err, chain.ErrAccountNotFound) {
+		t.Fatalf("unfunded payer: %v", err)
+	}
+	first, err := e.svc.PrepareWalletOpen(ctx, j.ID, e.key(), "GPAYER")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Preparing again (e.g. the transaction expired) replaces it.
+	second, err := e.svc.PrepareWalletOpen(ctx, j.ID, e.key(), "GPAYER")
+	if err != nil || second.PendingTxHash == first.PendingTxHash {
+		t.Fatalf("re-prepare: %v", err)
+	}
+	var other [32]byte
+	other[0] = 1
+	if _, err := e.svc.PrepareWalletOpen(ctx, j.ID, other, "GPAYER"); !errors.Is(err, service.ErrConflict) {
+		t.Fatalf("other key: %v", err)
+	}
+	// Stopping while waiting for the signature closes without a channel.
+	if j, err = e.svc.Stop(ctx, j.ID); err != nil || j.State != job.StateClosed || j.PendingTx != "" {
+		t.Fatalf("stop: %v %+v", err, j)
+	}
+	if _, err := e.svc.PrepareWalletOpen(ctx, j.ID, e.key(), "GPAYER"); !errors.Is(err, service.ErrConflict) {
+		t.Fatalf("prepare after close: %v", err)
+	}
+}
+
+func TestWalletSubmitFailureThatLandedIsRecovered(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	j, _, _ := e.svc.CreateJob(ctx, "cube", "")
+	j, err := e.svc.PrepareWalletOpen(ctx, j.ID, e.key(), "GPAYER")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The send times out, but the deploy landed: recovery must adopt it.
+	e.fake.FailSubmit = errors.New("wait for tx: timeout")
+	e.fake.Register(j.PendingChannel, e.key())
+	e.fake.Recover = map[string]service.OpenResult{j.ID: {ChannelID: j.PendingChannel, Funder: "GPAYER", Recipient: "GFAKERECIPIENT", RefundWaitingPeriod: 120}}
+	j, err = e.svc.SubmitWalletOpen(ctx, j.ID, fakechain.SignFake(j.PendingTx))
+	if err != nil || j.State != job.StateReady || j.ChannelID == "" {
+		t.Fatalf("recovered submit: %v %+v", err, j)
+	}
+}

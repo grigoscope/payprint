@@ -265,3 +265,29 @@ func TestHTTPConflicts(t *testing.T) {
 		t.Errorf("channel on closed job: %d %v", code, body)
 	}
 }
+
+func TestHTTPWalletOpen(t *testing.T) {
+	h := newHarness(t)
+	_, j := h.do("POST", "/jobs", map[string]string{"model": "cube"})
+	id := j["id"].(string)
+	key := strings.Repeat("ab", 32)
+	if code, body := h.do("POST", "/jobs/"+id+"/channel", map[string]string{"commitment_key": key, "payer": "not-an-address"}); code != 400 || body["code"] != "bad_payer" {
+		t.Errorf("bad payer: %d %v", code, body)
+	}
+	payer := "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7"
+	code, body := h.do("POST", "/jobs/"+id+"/channel", map[string]string{"commitment_key": key, "payer": payer})
+	if code != 200 || body["state"] != "awaiting_signature" {
+		t.Fatalf("prepare: %d %v", code, body)
+	}
+	wtx, _ := body["wallet_tx"].(map[string]any)
+	if wtx == nil || wtx["xdr"] == "" || wtx["hash"] == "" {
+		t.Fatalf("no wallet_tx: %v", body)
+	}
+	if code, body := h.do("POST", "/jobs/"+id+"/channel/submit", map[string]string{"signed_tx": "signed:wrong"}); code != 422 || body["code"] != "bad_signed_tx" {
+		t.Errorf("wrong tx: %d %v", code, body)
+	}
+	code, body = h.do("POST", "/jobs/"+id+"/channel/submit", map[string]string{"signed_tx": fakechain.SignFake(wtx["xdr"].(string))})
+	if code != 200 || body["state"] != "ready" || body["funder"] != payer || body["wallet_tx"] != nil {
+		t.Fatalf("submit: %d %v", code, body)
+	}
+}

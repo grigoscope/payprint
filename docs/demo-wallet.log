@@ -1,0 +1,42 @@
+go run ./cmd/demo
+PayPrint demo on Stellar TESTNET (accounts are throwaway, funded by friendbot)
+starting in-process server (operator account, wasm check)...
+server http://127.0.0.1:46735, operator GA2GAHEVNJDXXC4HPSEKJHM6U2KA7R72UMCQFIR4Z3BF27PMKPENC7C4
+
+[1] 4 layers printed, layer 5 signed, then the client presses Stop (defect) while it prints
+  job 7a867fba76b32112: 20 layers, deposit 36000000 stroops
+  opening channel on testnet (deploy + deposit)...
+  channel CAUQTMJ5Y7XGUFUDCBLLGHXFVMCTEQBGQFM4VAE2PBKNYMVGUIV3QPK6
+  open tx 552afc19fe55dc2a0dc7ddb5a16328edbafe2dbb5f03a3b53cbb7b5a7082ee84
+  signed layer  1: cumulative 1800000 stroops
+  signed layer  2: cumulative 3600000 stroops
+  signed layer  3: cumulative 5400000 stroops
+  signed layer  4: cumulative 7200000 stroops
+  signed layer  5: cumulative 9000000 stroops; it starts printing
+  stop (defect) during layer 5/20
+  closed (client_stop): signed 9000000, operator paid 7200000, payer refunded 28800000
+  close tx 3450cc720bc851debf21d1937c463b12553ac1f1285ae5201e1a51e163288797
+  on-chain: withdrawn 7200000, channel balance 0
+
+[2] the payer opens the channel from their own key (like a wallet), pays 2 layers, then calls close_start
+  payer account GCZHXSADFQNQNL25M6556F7SA57SM7E2WS4XMVMJKUPDDI46O6YIPA6O (key stays with the client, like a wallet)
+  job 91ce49dabc5add57: deploy tx built by the server, signed by the payer, submitted
+  channel CCAHXERHPYAWOABHBJ6ZEIZSK46K4JN2Y27SDVM2XGVCLFX2BBIE7PM7, open tx d57c47bd42818d9ba66124d8d44b7e508822d663d16742a37bb3999ba0b1ee45
+  signed layer  1: cumulative 1800000 stroops
+  signed layer  2: cumulative 3600000 stroops
+  payer close_start tx da8be7f8edc1e6b69aa85f75a088ad5c26bb5214181bf644dae2e23402a9102b (signed by the payer); waiting for the operator
+  closed (payer_close_start): signed 3600000, operator paid 3600000, payer refunded 32400000
+  close tx 49a73f8a7b1c52cb8ed33fa63ae016adfecd3b871a0b03700434882b44690d27
+  on-chain: withdrawn 3600000, channel balance 0
+
+== Summary (testnet) ==
+client stops during layer 5: reason=client_stop signed=9000000 paid=7200000 refund=28800000
+  channel     https://stellar.expert/explorer/testnet/contract/CAUQTMJ5Y7XGUFUDCBLLGHXFVMCTEQBGQFM4VAE2PBKNYMVGUIV3QPK6
+  open tx     https://stellar.expert/explorer/testnet/tx/552afc19fe55dc2a0dc7ddb5a16328edbafe2dbb5f03a3b53cbb7b5a7082ee84
+  close tx    https://stellar.expert/explorer/testnet/tx/3450cc720bc851debf21d1937c463b12553ac1f1285ae5201e1a51e163288797
+wallet payer opens, pays 2 layers, calls close_start: reason=payer_close_start signed=3600000 paid=3600000 refund=32400000
+  channel     https://stellar.expert/explorer/testnet/contract/CCAHXERHPYAWOABHBJ6ZEIZSK46K4JN2Y27SDVM2XGVCLFX2BBIE7PM7
+  open tx     https://stellar.expert/explorer/testnet/tx/d57c47bd42818d9ba66124d8d44b7e508822d663d16742a37bb3999ba0b1ee45
+  close_start https://stellar.expert/explorer/testnet/tx/da8be7f8edc1e6b69aa85f75a088ad5c26bb5214181bf644dae2e23402a9102b
+  close tx    https://stellar.expert/explorer/testnet/tx/49a73f8a7b1c52cb8ed33fa63ae016adfecd3b871a0b03700434882b44690d27
+DEMO OK

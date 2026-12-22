@@ -15,6 +15,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stellar/go-stellar-sdk/strkey"
+
+	"github.com/grigoscope/payprint/internal/chain"
 	"github.com/grigoscope/payprint/internal/job"
 	"github.com/grigoscope/payprint/internal/service"
 	"github.com/grigoscope/payprint/internal/store"
@@ -33,6 +36,10 @@ type Info struct {
 	StopAfterMS  int64 `json:"stop_after_ms,omitempty"`
 	// Demo says whether the demo-only payer endpoints are enabled.
 	Demo bool `json:"demo"`
+	// Wallet says whether the payer can open the channel from their own
+	// wallet; wallets must sign for NetworkPassphrase.
+	Wallet            bool   `json:"wallet"`
+	NetworkPassphrase string `json:"network_passphrase,omitempty"`
 }
 
 // Server is the HTTP handler.
@@ -52,6 +59,7 @@ func New(svc *service.Service, info Info, static fs.FS, log *slog.Logger) *Serve
 	s.mux.HandleFunc("POST /jobs", s.createJob)
 	s.mux.HandleFunc("GET /jobs/{id}", s.getJob)
 	s.mux.HandleFunc("POST /jobs/{id}/channel", s.openChannel)
+	s.mux.HandleFunc("POST /jobs/{id}/channel/submit", s.submitChannel)
 	s.mux.HandleFunc("POST /jobs/{id}/pay", s.pay)
 	s.mux.HandleFunc("POST /jobs/{id}/stop", s.stop)
 	s.mux.HandleFunc("GET /jobs/{id}/events", s.events)
@@ -116,9 +124,18 @@ type JobView struct {
 	CloseAttempts    int       `json:"close_attempts,omitempty"`
 	CloseStartLedger uint32    `json:"close_start_effective_ledger,omitempty"`
 	LastError        string    `json:"last_error,omitempty"`
+	WalletTx         *WalletTx `json:"wallet_tx,omitempty"` // set while the deploy waits for the payer's signature
 	Links            Links     `json:"links"`
 	CreatedAt        time.Time `json:"created_at"`
 	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// WalletTx is an unsigned transaction for the payer's wallet to sign.
+type WalletTx struct {
+	XDR               string `json:"xdr"`
+	Hash              string `json:"hash"`
+	NetworkPassphrase string `json:"network_passphrase"`
+	ChannelID         string `json:"channel_id,omitempty"`
 }
 
 // Links are stellar.expert explorer URLs.
@@ -145,6 +162,9 @@ func (s *Server) view(j *job.Job) JobView {
 	}
 	if !j.AcceptsPayments() {
 		v.NextAmount = 0
+	}
+	if j.State == job.StateSigning && j.PendingTx != "" {
+		v.WalletTx = &WalletTx{XDR: j.PendingTx, Hash: j.PendingTxHash, NetworkPassphrase: s.info.NetworkPassphrase, ChannelID: j.PendingChannel}
 	}
 	ex := strings.TrimRight(s.info.Explorer, "/")
 	if ex != "" {
@@ -226,7 +246,8 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 }
 
 type channelReq struct {
-	CommitmentKey string `json:"commitment_key"` // hex ed25519 public key
+	CommitmentKey string `json:"commitment_key"`  // hex ed25519 public key
+	Payer         string `json:"payer,omitempty"` // payer's account (G...); empty: the demo payer funds the channel
 }
 
 func (s *Server) openChannel(w http.ResponseWriter, r *http.Request) {
@@ -241,6 +262,21 @@ func (s *Server) openChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	var key [32]byte
 	copy(key[:], raw)
+	if req.Payer != "" {
+		if !strkey.IsValidEd25519PublicKey(req.Payer) {
+			writeErr(w, http.StatusBadRequest, "bad_payer", "payer must be a Stellar account address (G...)")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
+		defer cancel()
+		j, err := s.svc.PrepareWalletOpen(ctx, r.PathValue("id"), key, req.Payer)
+		if err != nil {
+			s.walletFail(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.view(j))
+		return
+	}
 	// Deploying takes a few ledgers; don't let a client disconnect abort it.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), s.openTimeout)
 	defer cancel()
@@ -259,6 +295,113 @@ func (s *Server) openChannel(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusAccepted
 	}
 	writeJSON(w, status, s.view(j))
+}
+
+type submitReq struct {
+	SignedTx string `json:"signed_tx"` // base64 envelope XDR signed by the payer's wallet
+}
+
+// submitChannel sends the wallet-signed channel deploy transaction.
+func (s *Server) submitChannel(w http.ResponseWriter, r *http.Request) {
+	var req submitReq
+	if !decode(w, r, &req) {
+		return
+	}
+	if req.SignedTx == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "signed_tx is required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), s.openTimeout)
+	defer cancel()
+	j, err := s.svc.SubmitWalletOpen(ctx, r.PathValue("id"), req.SignedTx)
+	if err != nil {
+		s.walletFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.view(j))
+}
+
+// walletFail maps errors of the wallet flows to HTTP responses.
+func (s *Server) walletFail(w http.ResponseWriter, err error) {
+	var se *chain.SimulationError
+	switch {
+	case errors.Is(err, service.ErrNotFound), errors.Is(err, service.ErrConflict), errors.Is(err, service.ErrBusy):
+		s.fail(w, err)
+	case errors.Is(err, service.ErrNoWallet):
+		writeErr(w, http.StatusBadRequest, "wallet_unsupported", err.Error())
+	case errors.Is(err, chain.ErrAccountNotFound):
+		writeErr(w, http.StatusUnprocessableEntity, "payer_account_not_found", "the payer account does not exist on testnet yet; fund it with friendbot first")
+	case errors.Is(err, chain.ErrBadSignedTx):
+		writeErr(w, http.StatusUnprocessableEntity, "bad_signed_tx", err.Error())
+	case errors.As(err, &se):
+		// Usually the payer cannot cover the deposit plus fees.
+		writeErr(w, http.StatusUnprocessableEntity, "simulation_failed", err.Error())
+	default:
+		s.log.Warn("wallet flow failed", "err", err)
+		writeErr(w, http.StatusBadGateway, "chain_error", err.Error())
+	}
+}
+
+// WalletTools serves the payer-wallet helpers: testnet funding and payer-side
+// channel calls (close_start, refund) signed in the payer's wallet.
+type WalletTools interface {
+	Fund(ctx context.Context, address string) error
+	PreparePayerCall(ctx context.Context, jobID, fn string) (WalletTx, error)
+	SubmitPayerCall(ctx context.Context, jobID, signedTx string) (tx string, err error)
+}
+
+// EnableWallet registers the payer-wallet endpoints.
+func (s *Server) EnableWallet(t WalletTools, passphrase string) {
+	s.info.Wallet, s.info.NetworkPassphrase = true, passphrase
+	s.mux.HandleFunc("POST /testnet/fund", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Address string `json:"address"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		if !strkey.IsValidEd25519PublicKey(req.Address) {
+			writeErr(w, http.StatusBadRequest, "bad_payer", "address must be a Stellar account address (G...)")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
+		defer cancel()
+		if err := t.Fund(ctx, req.Address); err != nil {
+			writeErr(w, http.StatusBadGateway, "friendbot_error", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"funded": true, "address": req.Address})
+	})
+	s.mux.HandleFunc("POST /jobs/{id}/payer-tx", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Function string `json:"function"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
+		defer cancel()
+		tx, err := t.PreparePayerCall(ctx, r.PathValue("id"), req.Function)
+		if err != nil {
+			s.walletFail(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, tx)
+	})
+	s.mux.HandleFunc("POST /jobs/{id}/payer-tx/submit", func(w http.ResponseWriter, r *http.Request) {
+		var req submitReq
+		if !decode(w, r, &req) {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+		defer cancel()
+		tx, err := t.SubmitPayerCall(ctx, r.PathValue("id"), req.SignedTx)
+		if err != nil {
+			s.walletFail(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"tx": tx})
+	})
 }
 
 type payReq struct {
