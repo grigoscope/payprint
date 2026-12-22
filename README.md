@@ -10,7 +10,8 @@ thirty.
 
 Built for **Stellar Hacks: Full Orbit**. Runs on **Stellar testnet only**.
 
-**Demo video (1 min, voiced):** [docs/payprint-demo.mp4](docs/payprint-demo.mp4): order, per-layer
+**Demo video (1 min, voiced):** [YouTube](https://youtu.be/FA_Kz3MtxbE) (also in the repo:
+[docs/payprint-demo.mp4](docs/payprint-demo.mp4)): order, per-layer
 payment, stop on a defect with fair settlement, a cheating payer caught by the
 watcher, your own G-code, a real Klipper printer.
 
