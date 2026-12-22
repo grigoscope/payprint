@@ -5,7 +5,7 @@ info:
   description: |
     Pay-per-layer remote 3D printing over a Stellar one-way payment channel (testnet only).
 
-    Flow: `POST /jobs` -> `POST /jobs/{id}/channel` -> for each layer `POST /jobs/{id}/pay` -> optional `POST /jobs/{id}/stop`.
+    Flow: `POST /jobs` (or `POST /jobs/gcode` with a sliced file) -> `POST /jobs/{id}/channel` -> for each layer `POST /jobs/{id}/pay` -> optional `POST /jobs/{id}/stop`.
     All amounts are integer **stroops** (1 XLM = 10,000,000 stroops). A payment is a
     cumulative commitment: the amount paid for layers 1..N, signed with the client's
     ed25519 commitment key over the exact bytes the contract verifies:
@@ -36,7 +36,9 @@ paths:
                     properties:
                       network: { type: string, example: testnet }
                       recipient: { type: string, description: Printer operator account (G...) }
-                      printer: { type: string, example: simulator }
+                      printer: { type: string, enum: [simulator, moonraker] }
+                      gcode_only: { type: boolean, description: A real printer prints uploaded G-code only; POST /jobs with a built-in model is refused }
+                      max_gcode_bytes: { type: integer, description: Upload limit of POST /jobs/gcode }
                       wasm_hash: { type: string }
                       wallet: { type: boolean, description: Payer wallet flow available }
                       network_passphrase: { type: string, description: Network wallets must sign for }
@@ -85,6 +87,55 @@ paths:
         "200": { description: Replayed (same Idempotency-Key), content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
         "400": { $ref: "#/components/responses/Error" }
         "409": { description: Idempotency-Key already used for a different request, $ref: "#/components/responses/Error" }
+  /jobs/gcode:
+    post:
+      operationId: uploadGCode
+      summary: Create a job from a sliced G-code file
+      description: |
+        The body is the plain-text G-code file. The server splits it into layers (a new layer
+        starts when the nozzle extrudes above the current layer) and prices each layer by a base
+        fee, the filament it extrudes and its estimated machine time. Files with more than 400
+        layers are grouped into 400 payment steps. The file is stored with the job; a real
+        printer prints exactly the byte range of each paid layer.
+      parameters:
+        - in: query
+          name: name
+          schema: { type: string, maxLength: 120 }
+          description: File name shown to the user
+        - in: header
+          name: Idempotency-Key
+          schema: { type: string, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          text/x-gcode: { schema: { type: string } }
+          application/octet-stream: { schema: { type: string, format: binary } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "200": { description: Replayed (same Idempotency-Key), content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "400": { description: "bad_gcode: no extrusion, inches, binary G-code or more than 2000 layers", $ref: "#/components/responses/Error" }
+        "413": { description: File larger than 20 MB, $ref: "#/components/responses/Error" }
+  /jobs/{id}/preview:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      operationId: getPreview
+      summary: Toolpath outline of an uploaded G-code job, for the 3D view
+      responses:
+        "200":
+          description: Simplified extrusion polylines per layer, in tenths of a millimetre
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  unit_mm: { type: number, example: 0.1 }
+                  min: { type: array, items: { type: integer }, description: "[x, y] of the bounding box" }
+                  max: { type: array, items: { type: integer } }
+                  layers:
+                    type: array
+                    description: "layers[i] is a list of polylines [x0, y0, x1, y1, ...]"
+                    items: { type: array, items: { type: array, items: { type: integer } } }
+        "404": { $ref: "#/components/responses/Error" }
   /jobs/{id}:
     parameters: [{ $ref: "#/components/parameters/id" }]
     get:
@@ -281,7 +332,7 @@ paths:
         Replays the stored event log (after `Last-Event-ID` or `?after=`), then streams live events.
         SSE `id` is the event sequence number, `event` is the type, `data` is the Event JSON.
         Types: job_created, channel_opening, channel_opened, open_failed, payment_accepted, payment_rejected,
-        layer_started, layer_printed, layer_aborted, paused, resumed, recovered, close_start_detected,
+        layer_started, layer_printed, layer_aborted, printer_stopped, paused, resumed, recovered, close_start_detected,
         stopping, close_failed, closed.
       parameters:
         - { in: header, name: Last-Event-ID, schema: { type: integer } }
@@ -365,16 +416,28 @@ components:
         shape:
           type: object
           properties:
-            kind: { type: string, enum: [square, disc, ring] }
+            kind: { type: string, enum: [square, disc, ring, path] }
             size_mm: { type: integer }
             outer_mm: { type: integer }
             inner_mm: { type: integer }
             height_mm: { type: integer }
+            height_um: { type: integer, description: "kind=path (G-code): layer height in micrometres" }
+            width_um: { type: integer, description: "kind=path: bounding box of the part" }
+            depth_um: { type: integer }
+        filament_um: { type: integer, format: int64, description: "G-code: filament extruded in this layer, micrometres" }
+        time_ms: { type: integer, format: int64, description: "G-code: estimated machine time" }
+        gcode:
+          type: object
+          description: "G-code: byte range [start, end) of this layer in the uploaded file"
+          properties:
+            start: { type: integer, format: int64 }
+            end: { type: integer, format: int64 }
     Job:
       type: object
       properties:
         id: { type: string }
-        model: { type: string }
+        model: { type: string, description: "cube, vase or gcode" }
+        file: { type: string, description: Uploaded G-code file name }
         state: { type: string, enum: [new, awaiting_signature, opening, ready, printing, paused, closing, closed] }
         reason: { type: string, enum: [completed, client_stop, payment_timeout, payer_close_start] }
         layer_count: { type: integer }

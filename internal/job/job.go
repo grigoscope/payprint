@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/grigoscope/payprint/internal/gcode"
 )
 
 // State of a print job.
@@ -38,6 +40,7 @@ const (
 type Job struct {
 	ID     string     `json:"id"`
 	Model  string     `json:"model"`
+	File   string     `json:"file,omitempty"` // uploaded G-code file name
 	Layers []Layer    `json:"layers"`
 	State  State      `json:"state"`
 	Reason StopReason `json:"reason,omitempty"`
@@ -88,6 +91,11 @@ func New(id, model string, now time.Time) (*Job, error) {
 		return nil, err
 	}
 	return &Job{ID: id, Model: model, Layers: layers, State: StateNew, CreatedAt: now, UpdatedAt: now}, nil
+}
+
+// NewFromGCode creates a job priced from an uploaded G-code file.
+func NewFromGCode(id, file string, r *gcode.Result, now time.Time) *Job {
+	return &Job{ID: id, Model: ModelGCode, File: file, Layers: GCodeLayers(r), State: StateNew, CreatedAt: now, UpdatedAt: now}
 }
 
 // Total is the full price and the channel deposit, in stroops.

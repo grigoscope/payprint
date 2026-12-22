@@ -50,6 +50,11 @@ CREATE TABLE IF NOT EXISTS idempotency (
 	key    TEXT PRIMARY KEY,
 	job_id TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS files (
+	job_id  TEXT PRIMARY KEY,
+	gcode   BLOB NOT NULL,
+	preview BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS kv (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL
@@ -78,6 +83,12 @@ func (s *Store) Close() error { return s.db.Close() }
 // CreateJob inserts j. If idemKey is non-empty and was used before, the
 // earlier job is returned with created=false and j is not inserted.
 func (s *Store) CreateJob(ctx context.Context, j *job.Job, idemKey string, ev Event) (*job.Job, bool, error) {
+	return s.CreateJobWithFile(ctx, j, idemKey, ev, nil, nil)
+}
+
+// CreateJobWithFile is CreateJob for an uploaded G-code file, stored with
+// its preview in the same transaction.
+func (s *Store) CreateJobWithFile(ctx context.Context, j *job.Job, idemKey string, ev Event, gcode, preview []byte) (*job.Job, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, false, err
@@ -105,10 +116,34 @@ func (s *Store) CreateJob(ctx context.Context, j *job.Job, idemKey string, ev Ev
 		j.ID, string(j.State), string(data), ts(j.UpdatedAt)); err != nil {
 		return nil, false, err
 	}
+	if gcode != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO files(job_id, gcode, preview) VALUES(?,?,?)`, j.ID, gcode, preview); err != nil {
+			return nil, false, err
+		}
+	}
 	if _, err := appendEvents(ctx, tx, j.ID, []Event{ev}); err != nil {
 		return nil, false, err
 	}
 	return j, true, tx.Commit()
+}
+
+// GCode returns the uploaded G-code of a job.
+func (s *Store) GCode(ctx context.Context, jobID string) ([]byte, error) {
+	return s.fileColumn(ctx, jobID, "gcode")
+}
+
+// Preview returns the toolpath preview (JSON) of a job's G-code.
+func (s *Store) Preview(ctx context.Context, jobID string) ([]byte, error) {
+	return s.fileColumn(ctx, jobID, "preview")
+}
+
+func (s *Store) fileColumn(ctx context.Context, jobID, col string) ([]byte, error) {
+	var v []byte
+	err := s.db.QueryRowContext(ctx, `SELECT `+col+` FROM files WHERE job_id=?`, jobID).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return v, err
 }
 
 // SaveJob updates j and appends events atomically. It returns the stored

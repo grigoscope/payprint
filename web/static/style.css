@@ -67,6 +67,8 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) 400px; gap: 18px; pa
 /* order */
 .choices { display: grid; gap: 8px; }
 .choices.two { grid-template-columns: 1fr 1fr; }
+.choices.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.choices.three .choice b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .choice { position: relative; display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--panel-2); cursor: pointer; transition: border-color .15s, background .15s; }
 .choice:hover { border-color: #4b5568; }
 .choice:has(input:checked), .choice.on { border-color: var(--accent); background: #2a1e0c; }

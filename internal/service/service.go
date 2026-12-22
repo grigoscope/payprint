@@ -11,9 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"sync"
 	"time"
 
+	"github.com/grigoscope/payprint/internal/gcode"
 	"github.com/grigoscope/payprint/internal/job"
 	"github.com/grigoscope/payprint/internal/printer"
 	"github.com/grigoscope/payprint/internal/store"
@@ -80,6 +82,7 @@ type Config struct {
 	PauseAfter time.Duration // no payment for this long: pause
 	StopAfter  time.Duration // no payment for this long: stop and close
 	CloseRetry time.Duration // first retry delay for a failed close (doubles, capped at 30s)
+	PrintRetry time.Duration // wait after a printer error before trying the layer again
 }
 
 // Errors returned to API callers.
@@ -120,6 +123,9 @@ type runner struct {
 func New(st *store.Store, ch Channels, pr printer.Printer, cfg Config, log *slog.Logger) *Service {
 	if cfg.CloseRetry <= 0 {
 		cfg.CloseRetry = time.Second
+	}
+	if cfg.PrintRetry <= 0 {
+		cfg.PrintRetry = 5 * time.Second
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
@@ -216,9 +222,16 @@ func (s *Service) Shutdown() {
 	s.wg.Wait()
 }
 
+// ErrNeedsGCode means the printer prints uploaded G-code only, not the
+// built-in demo models.
+var ErrNeedsGCode = errors.New("this printer prints uploaded G-code only")
+
 // CreateJob prices a model and stores a new job. A repeated idemKey returns
 // the job created the first time.
 func (s *Service) CreateJob(ctx context.Context, model, idemKey string) (*job.Job, bool, error) {
+	if g, ok := s.printer.(printer.GCodeOnly); ok && g.NeedsGCode() {
+		return nil, false, ErrNeedsGCode
+	}
 	j, err := job.New(newID(), model, s.now())
 	if err != nil {
 		return nil, false, err
@@ -230,6 +243,55 @@ func (s *Service) CreateJob(ctx context.Context, model, idemKey string) (*job.Jo
 		return nil, false, fmt.Errorf("%w: Idempotency-Key was already used for a %s job", ErrConflict, got.Model)
 	}
 	return got, created, err
+}
+
+// CreateGCodeJob slices and prices an uploaded G-code file and stores a new
+// job with the file. A repeated idemKey returns the job created the first
+// time.
+func (s *Service) CreateGCodeJob(ctx context.Context, name string, data []byte, idemKey string) (*job.Job, bool, error) {
+	r, err := gcode.Parse(data)
+	if err != nil {
+		return nil, false, err
+	}
+	j := job.NewFromGCode(newID(), name, r, s.now())
+	preview, err := json.Marshal(newPreview(r))
+	if err != nil {
+		return nil, false, err
+	}
+	e := ev("job_created", map[string]any{"model": job.ModelGCode, "file": name, "layers": j.LayerCount(), "physical_layers": r.PhysicalLayers, "total": j.Total()})
+	e.At = s.now()
+	got, created, err := s.store.CreateJobWithFile(ctx, j, idemKey, e, data, preview)
+	if err == nil && !created && got.Model != job.ModelGCode {
+		return nil, false, fmt.Errorf("%w: Idempotency-Key was already used for a %s job", ErrConflict, got.Model)
+	}
+	return got, created, err
+}
+
+// printerBusy refuses to open a second job on a real printer while another
+// one is open: one printer prints one part at a time. The simulator prints
+// any number of jobs side by side. Caller holds s.mu via update.
+func (s *Service) printerBusy(ctx context.Context, id string) error {
+	if g, ok := s.printer.(printer.GCodeOnly); !ok || !g.NeedsGCode() {
+		return nil
+	}
+	jobs, err := s.store.ActiveJobs(ctx)
+	if err != nil {
+		return err
+	}
+	for _, o := range jobs {
+		switch o.State {
+		case job.StateOpening, job.StateReady, job.StatePrinting, job.StatePaused:
+			if o.ID != id {
+				return fmt.Errorf("%w: the printer is busy with job %s", ErrBusy, o.ID)
+			}
+		}
+	}
+	return nil
+}
+
+// Preview returns the toolpath preview (JSON) of a G-code job.
+func (s *Service) Preview(ctx context.Context, id string) ([]byte, error) {
+	return s.store.Preview(ctx, id)
 }
 
 // Get returns a job.
@@ -252,6 +314,9 @@ func (s *Service) OpenChannel(ctx context.Context, id string, key [32]byte) (*jo
 	j, err := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
 		switch {
 		case j.State == job.StateNew:
+			if err := s.printerBusy(ctx, j.ID); err != nil {
+				return nil, err
+			}
 			j.State = job.StateOpening
 			j.CommitmentKey = key[:]
 			j.LastError = ""
@@ -314,6 +379,9 @@ func (s *Service) PrepareWalletOpen(ctx context.Context, id string, key [32]byte
 		if err := checkWalletOpen(j, key); err != nil {
 			return nil, err
 		}
+		if err := s.printerBusy(ctx, j.ID); err != nil {
+			return nil, err
+		}
 		j.State = job.StateSigning
 		j.CommitmentKey = key[:]
 		j.Funder = p.Payer
@@ -351,6 +419,9 @@ func (s *Service) SubmitWalletOpen(ctx context.Context, id, signedTx string) (*j
 	j, err := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
 		switch j.State {
 		case job.StateSigning:
+			if err := s.printerBusy(ctx, j.ID); err != nil {
+				return nil, err
+			}
 		case job.StateOpening:
 			return nil, fmt.Errorf("%w: channel is being opened", ErrBusy)
 		case job.StateReady, job.StatePrinting, job.StatePaused:
@@ -625,10 +696,16 @@ func (s *Service) run(id string, r *runner) error {
 			return nil
 		}
 		if printLayer != nil {
-			if err := s.printOne(ctx, id, r, *printLayer); err != nil {
+			failed, err := s.printOne(ctx, id, r, *printLayer)
+			if err != nil {
 				return err
 			}
-			continue
+			if !failed {
+				continue
+			}
+			// The printer failed (not a stop): wait before trying the
+			// layer again, unless something wakes the runner.
+			wait = s.cfg.PrintRetry
 		}
 		t := time.NewTimer(wait)
 		select {
@@ -642,7 +719,9 @@ func (s *Service) run(id string, r *runner) error {
 	}
 }
 
-func (s *Service) printOne(ctx context.Context, id string, r *runner, l job.Layer) error {
+// printOne prints one layer. failed reports a printer error while the job
+// was still printing, so the caller can back off before retrying.
+func (s *Service) printOne(ctx context.Context, id string, r *runner, l job.Layer) (failed bool, _ error) {
 	pctx, cancel := context.WithCancel(ctx)
 	r.mu.Lock()
 	r.cancelPrint = cancel
@@ -653,9 +732,13 @@ func (s *Service) printOne(ctx context.Context, id string, r *runner, l job.Laye
 	r.mu.Unlock()
 	cancel()
 	if ctx.Err() != nil {
-		return ctx.Err() // server shutting down; layer will be reprinted after restart
+		return false, ctx.Err() // server shutting down; layer will be reprinted after restart
 	}
 	_, uerr := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
+		if err != nil && j.State == job.StatePrinting {
+			failed = true
+			s.log.Warn("printer error", "job", id, "layer", l.Index, "err", err)
+		}
 		if err == nil && j.State != job.StatePrinting {
 			// The stop won the race against the end of this layer. The close
 			// already settled on the layers printed before it, so this one
@@ -668,7 +751,7 @@ func (s *Service) printOne(ctx context.Context, id string, r *runner, l job.Laye
 		j.PrintedLayers = l.Index
 		return []store.Event{ev("layer_printed", map[string]any{"layer": l.Index, "of": j.LayerCount()})}, nil
 	})
-	return uerr
+	return failed, uerr
 }
 
 // --- closing ---------------------------------------------------------------
@@ -689,8 +772,35 @@ func (s *Service) startCloser(id string) {
 			delete(s.closers, id)
 			s.mu.Unlock()
 		}()
+		s.finishPrinter(id)
 		s.closeLoop(id)
 	}()
+}
+
+// finishPrinter tells a real printer that the job will print no more
+// layers, so it can run its stop sequence (heaters off, lift the nozzle).
+// It runs again if the server restarts while closing; that is harmless.
+func (s *Service) finishPrinter(id string) {
+	f, ok := s.printer.(printer.Finisher)
+	if !ok {
+		return
+	}
+	j, err := s.store.GetJob(s.ctx, id)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
+	defer cancel()
+	completed := j.Reason == job.ReasonCompleted
+	if err := f.Finish(ctx, id, completed); err != nil {
+		s.log.Warn("printer stop sequence failed", "job", id, "err", err)
+		return
+	}
+	if !completed {
+		_, _ = s.update(s.ctx, id, func(j *job.Job) ([]store.Event, error) {
+			return []store.Event{ev("printer_stopped", map[string]any{"printer": s.printer.Name()})}, nil
+		})
+	}
 }
 
 // closeLoop submits close with the latest commitment, retrying until it
@@ -833,4 +943,29 @@ func (s *Service) OnPayerCloseStart(ctx context.Context, channelID string, ledge
 		}
 	}
 	return nil
+}
+
+// preview is the toolpath outline of a G-code job for the 3D view, in tenths
+// of a millimetre: Layers[i] is a list of polylines x0,y0,x1,y1,...
+type preview struct {
+	Unit   float64     `json:"unit_mm"`
+	Min    [2]int32    `json:"min"`
+	Max    [2]int32    `json:"max"`
+	Layers [][][]int32 `json:"layers"`
+}
+
+func newPreview(r *gcode.Result) preview {
+	t := func(v float64) int32 { return int32(math.Round(v * 10)) }
+	p := preview{Unit: 0.1, Min: [2]int32{t(r.MinX), t(r.MinY)}, Max: [2]int32{t(r.MaxX), t(r.MaxY)}, Layers: make([][][]int32, len(r.Steps))}
+	for i, s := range r.Steps {
+		p.Layers[i] = make([][]int32, len(s.Paths))
+		for k, path := range s.Paths {
+			q := make([]int32, len(path))
+			for n, v := range path {
+				q[n] = t(float64(v))
+			}
+			p.Layers[i][k] = q
+		}
+	}
+	return p
 }

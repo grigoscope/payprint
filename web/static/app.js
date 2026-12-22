@@ -11,7 +11,7 @@ const CURRENT_KEY = "payprint.currentJob";
 
 const state = {
   info: null,
-  models: {},       // model -> quote {layers, deposit}
+  models: {},       // model -> quote {layers, deposit}; "gcode": the uploaded file {layers, deposit, file, draft, preview}
   job: null,
   quote: null,      // layers as priced when the job was created; the client signs only these amounts
   key: null,        // { privateKey, publicHex }
@@ -90,7 +90,8 @@ function render() {
   const info = state.info;
   const busy = state.busy;
   const walletMode = payerMode() === "wallet";
-  $("startBtn").disabled = busy || !info || !!(j && j.state !== "closed") || state.watchOnly || (walletMode && !state.wallet);
+  const needsFile = !j && $("model").value === "gcode" && !state.models.gcode;
+  $("startBtn").disabled = busy || !info || !!(j && j.state !== "closed") || state.watchOnly || (walletMode && !state.wallet) || needsFile;
   $("startBtn").hidden = !!j;
   $("startBtn").textContent = walletMode && !state.wallet ? "Connect a wallet to start" : walletMode ? "Sign deposit in wallet and start" : "Deposit and start printing";
   $("newBtn").hidden = !(j && j.state === "closed") || state.watchOnly;
@@ -204,7 +205,8 @@ function escapeHtml(s) {
 function describe(e) {
   const d = e.data || {};
   switch (e.type) {
-    case "job_created": return [`Order: ${d.model}, ${d.layers} layers, ${xlm(d.total)}`, "", true];
+    case "job_created": return [`Order: ${d.file || d.model}, ${d.layers} layers, ${xlm(d.total)}`, "", true];
+    case "printer_stopped": return ["Printer stopped: nozzle lifted, heaters off"];
     case "awaiting_signature": return ["Waiting for the deposit signature in your wallet"];
     case "channel_opening": return [`Depositing ${xlm(d.deposit)}...`];
     case "channel_opened": return [`Deposit of ${xlm(d.deposit)} locked in the channel`, "good"];
@@ -315,12 +317,14 @@ async function start() {
   banner(null);
   render();
   try {
-    const job = await api("POST", "/jobs", { model });
+    // An uploaded file is already a job (priced, not opened yet).
+    const job = model === "gcode" ? await api("GET", `/jobs/${state.models.gcode.draft}`) : await api("POST", "/jobs", { model });
+    if (job.state !== "new") throw new Error("this upload was already used for an order; upload the file again");
     state.job = job;
     state.quote = job.layers.map((l) => ({ index: l.index, cumulative: l.cumulative }));
     state.jobPayer = payerMode() === "wallet" ? state.wallet : null;
     localStorage.setItem(CURRENT_KEY, JSON.stringify({ id: job.id, quote: state.quote, payer: state.jobPayer }));
-    scene.setLayers(job.layers);
+    scene.setLayers(job.layers, state.models.gcode?.draft === job.id ? state.models.gcode.preview : null);
     subscribe(job.id);
     state.key = await createKey(job.id);
     render();
@@ -461,6 +465,7 @@ function newOrder() {
   if (state.events) state.events.close();
   localStorage.removeItem(CURRENT_KEY);
   Object.assign(state, { job: null, quote: null, key: null, jobPayer: null, lastSigned: 0, printingIndex: 0 });
+  delete state.models.gcode; // an upload is one order
   $("events").innerHTML = "";
   $("live").textContent = "offline";
   banner(null);
@@ -474,14 +479,26 @@ function buildModelCards() {
   box.innerHTML = "";
   for (const opt of $("model").options) {
     const q = state.models[opt.value];
-    if (!q) continue;
+    const upload = opt.value === "gcode";
+    if (!q && !upload) continue;
+    if (!upload && state.info?.gcode_only) continue; // a real printer prints uploaded files only
     const b = document.createElement("button");
     b.type = "button";
     b.className = "choice";
     b.dataset.model = opt.value;
     b.setAttribute("role", "radio");
-    b.innerHTML = `<b>${escapeHtml(opt.textContent)}</b><small>${q.layers.length} layers</small><span class="price">${xlm(q.deposit)}</span>`;
+    if (upload) {
+      b.innerHTML = q
+        ? `<b title="${escapeHtml(q.file)}">${escapeHtml(q.file)}</b><small>${q.layers.length} layers</small><span class="price">${xlm(q.deposit)}</span>`
+        : `<b>Your G-code</b><small>Upload a sliced file</small><span class="price">.gcode</span>`;
+    } else {
+      b.innerHTML = `<b>${escapeHtml(opt.textContent)}</b><small>${q.layers.length} layers</small><span class="price">${xlm(q.deposit)}</span>`;
+    }
     b.addEventListener("click", () => {
+      // The file card: a first click selects it (showing the sample link)
+      // and opens the file picker; once selected, a click picks another file.
+      if (upload && (!q || $("model").value === "gcode")) $("gcodeFile").click();
+      if ($("model").value === opt.value) return;
       $("model").value = opt.value;
       $("model").dispatchEvent(new Event("change"));
     });
@@ -489,12 +506,58 @@ function buildModelCards() {
   }
 }
 
+/** Uploads a G-code file: the server slices and prices it as a new job. */
+async function uploadGCode(name, body) {
+  state.busy = true;
+  banner(`<span class="spinner"></span>Reading ${escapeHtml(name)}...`, "info");
+  render();
+  try {
+    const resp = await fetch(`/jobs/gcode?name=${encodeURIComponent(name)}`, { method: "POST", headers: { "Content-Type": "text/x-gcode" }, body });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok) throw new ApiError(resp.status, data);
+    const preview = await api("GET", `/jobs/${data.id}/preview`);
+    state.models.gcode = { layers: data.layers, deposit: data.deposit, file: data.file, draft: data.id, preview };
+    $("model").value = "gcode";
+    buildModelCards();
+    banner(null);
+    showQuote();
+  } catch (e) {
+    banner(`Could not use this file: ${escapeHtml(e.message)}`);
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function useSample(ev) {
+  ev.preventDefault();
+  const resp = await fetch("samples/hex-cup.gcode");
+  await uploadGCode("hex-cup.gcode", await resp.blob());
+}
+
+async function previewOf(job) {
+  if (job.model !== "gcode") return null;
+  try { return await api("GET", `/jobs/${job.id}/preview`); } catch { return null; }
+}
+
 function showQuote() {
-  const q = state.models[$("model").value];
-  if (!q) return;
-  if (!state.job) scene.setLayers(q.layers);
-  const first = q.layers[0].price;
-  $("quote").innerHTML = `Deposit <b>${xlm(q.deposit)}</b>, from <b>${xlm(first)}</b> per layer. Unprinted layers come back.`;
+  const model = $("model").value;
+  const q = state.models[model];
+  $("gcodeHint").hidden = model !== "gcode" && !state.info?.gcode_only;
+  if (!q) {
+    if (model === "gcode") {
+      if (!state.job) scene.setLayers([]);
+      $("quote").innerHTML = "Upload a sliced G-code file to get a price per layer.";
+    }
+    render();
+    return;
+  }
+  if (!state.job) scene.setLayers(q.layers, q.preview);
+  const prices = q.layers.map((l) => l.price);
+  const lo = prices.reduce((a, b) => (a < b ? a : b)), hi = prices.reduce((a, b) => (a > b ? a : b));
+  $("quote").innerHTML = model === "gcode"
+    ? `Deposit <b>${xlm(q.deposit)}</b>, <b>${xlm(lo)}</b> to <b>${xlm(hi)}</b> per layer by filament and machine time. Unprinted layers come back.`
+    : `Deposit <b>${xlm(q.deposit)}</b>, from <b>${xlm(prices[0])}</b> per layer. Unprinted layers come back.`;
   render();
 }
 
@@ -509,7 +572,7 @@ async function resume() {
       $("autopay").checked = false;
       $("autopay").disabled = true;
       showQuote();
-      scene.setLayers(state.job.layers);
+      scene.setLayers(state.job.layers, await previewOf(state.job));
       subscribe(state.job.id);
       banner(`Watching job ${escapeHtml(state.job.id)} (read-only).`, "info");
     } catch (e) {
@@ -534,8 +597,13 @@ async function resume() {
       }
     }
     $("model").value = job.model;
+    const preview = await previewOf(job);
+    if (preview) {
+      state.models.gcode = { layers: job.layers, deposit: job.deposit, file: job.file, draft: job.id, preview };
+      buildModelCards();
+    }
     showQuote();
-    scene.setLayers(job.layers);
+    scene.setLayers(job.layers, preview);
     subscribe(job.id);
     if (!state.key && ACTIVE.includes(job.state)) banner("The signing key for this order is not in this browser, so it cannot pay. Stop the order or start a new one.");
     render();
@@ -559,6 +627,12 @@ async function init() {
   $("fundBtn").addEventListener("click", fund);
   for (const r of document.querySelectorAll('input[name="payer"]')) r.addEventListener("change", render);
   $("model").addEventListener("change", showQuote);
+  $("gcodeFile").addEventListener("change", (e) => {
+    const f = e.target.files[0];
+    e.target.value = "";
+    if (f) uploadGCode(f.name, f);
+  });
+  $("sampleLink").addEventListener("click", useSample);
   $("autopay").addEventListener("change", () => { render(); maybePay(); });
   $("verbose").addEventListener("change", (e) => document.querySelector(".log").classList.toggle("verbose", e.target.checked));
 
@@ -577,6 +651,7 @@ async function init() {
     $("operator").textContent = h.info.recipient || "-";
     const m = await api("GET", "/models");
     for (const q of m.models) state.models[q.model] = q;
+    if (h.info.gcode_only) $("model").value = "gcode";
     buildModelCards();
   } catch (e) {
     banner(`Server not available: ${escapeHtml(e.message)}`);

@@ -66,6 +66,36 @@ transaction links, the signed amounts, the operator address and the **Payer call
 close_start** test button are under **On-chain details** in the Payment card; tick
 **all events** above the log to see every per-layer event.
 
+**Your own G-code.** The third card, **Your G-code**, takes a sliced plain-text
+G-code file from any slicer (PrusaSlicer, Orca, Cura, ...), up to 20 MB. No file at hand?
+**Use a sample cup** loads [`hex-cup.gcode`](web/static/samples/hex-cup.gcode), a
+30-layer twisted hexagonal cup. The server splits the file into layers (a new layer
+starts when the nozzle extrudes above the current one, so Z hops do not count and no
+slicer comments are needed) and prices every layer separately:
+
+```
+price = 0.02 XLM per layer + 0.2 XLM per metre of filament + 0.18 XLM per hour of moves
+```
+
+So the solid bottom of the cup costs about 0.041 XLM a layer and the thin walls
+0.022 XLM. The 3D view draws the real toolpaths of each layer. Files with more than
+400 layers are grouped into 400 payment steps.
+
+![A G-code job stopped during layer 5: four printed layers of the sample cup (the solid bottom and the first wall layers, last one red), the purge line the file prints first, unpaid layers translucent; the operator gets exactly layers 1-4](docs/img/ui-gcode.png)
+
+**A real printer (Klipper + Moonraker).** Set `PAYPRINT_PRINTER=moonraker` and
+`PAYPRINT_MOONRAKER_URL=http://<printer>:7125`. The server then prints uploaded files
+only, one job at a time. For each paid layer it sends exactly that layer's bytes of
+the file through Moonraker's `POST /printer/gcode/script`, in chunks of 200 lines,
+followed by `M400`, which returns only when the printer has finished every move. So
+a layer counts as printed only when it physically is, and the next layer is not sent
+until it is paid. On a stop, a payment timeout or the payer's `close_start`, sending
+ends at the next chunk and a stop sequence runs: lift the nozzle 5 mm, heaters, fan
+and motors off (`PAYPRINT_MOONRAKER_STOP_GCODE` replaces it). A printer error (Klipper
+not homed, shut down) does not lose the layer: it is retried every 5 s, and the
+customer can stop at any time. This adapter is tested against a fake Moonraker, not
+yet on a physical printer.
+
 **Environment variables:** none are required, and no secrets are needed. Optional
 settings (layer time, pause/stop timeouts, port, the operator's testnet seed) are listed
 with their defaults in [`.env.example`](.env.example). Copy it to `.env` to change them;
@@ -249,7 +279,8 @@ internal/store      SQLite (modernc.org/sqlite, no cgo): job snapshots, event lo
 internal/api        HTTP handlers, SSE with Last-Event-ID replay      → openapi.yaml
 internal/chain      Soroban client on go-stellar-sdk: deploy, invoke, simulate, events, commitments
 internal/testnet    service.Channels on testnet + close_start watcher
-internal/printer    Printer interface; Simulator is the only implementation
+internal/gcode      G-code slicer: layer byte ranges, filament, machine time, toolpath preview
+internal/printer    Printer interface: Simulator, and Moonraker (Klipper) for a real printer
 internal/app        wiring shared by server, demo and integration test
 web/static          index.html, app.js, commitment.js, keystore.js, wallet.js (Varial), scene.js (Three.js), flatscene.js (2D fallback)
 contracts           channel.wasm (pinned upstream build), SOURCE.md
@@ -263,6 +294,8 @@ API (full spec in [`openapi.yaml`](openapi.yaml)):
 | GET | `/health` | status, operator account, timing |
 | GET | `/models` | price list for quoting |
 | POST | `/jobs` | `{model: cube\|vase}` → layers and prices |
+| POST | `/jobs/gcode?name=` | body: a G-code file → a job priced per layer from the file |
+| GET | `/jobs/{id}/preview` | toolpaths per layer of an uploaded file, for the 3D view |
 | POST | `/jobs/{id}/channel` | `{commitment_key}` → deploys the channel (demo payer); `{commitment_key, payer}` → unsigned deploy tx for the payer's wallet |
 | POST | `/jobs/{id}/channel/submit` | `{signed_tx}` → submits the wallet-signed deploy tx |
 | POST | `/jobs/{id}/payer-tx`, `/jobs/{id}/payer-tx/submit` | build / submit a wallet-signed `close_start` or `refund` |
@@ -294,6 +327,8 @@ Secrets are never logged or returned by the API, and `.env` is git-ignored.
 | Payment rules, all rejections | `internal/job`, `internal/service` (each rejection rule) | no |
 | Pause, timeout, stop, close retry, restart recovery, concurrency | `internal/service` with a test-only fake chain (`internal/fakechain`) | no |
 | HTTP API, error codes, SSE replay | `internal/api` | no |
+| G-code: layer ranges cover the file exactly, Z hops, relative and absolute extrusion, grouping, limits | `internal/gcode` | no |
+| Real printer: each paid layer sent byte for byte then `M400`, nothing unpaid sent, stop mid-layer runs the stop sequence, printer errors retried, one job at a time | `internal/printer`, `internal/service` with a fake Moonraker | no |
 | One transaction in flight per account (no shared sequence numbers when jobs settle together) | `internal/chain` with a fake RPC that enforces the sequence rule | no |
 | Wallet open: build, sign, hash check, submit; recovery if the send times out | `internal/service`, `internal/api` | no |
 | Full cycle, wallet payer (open and close_start from the payer's own key), unfunded payer and foreign signature refused, payer close_start, three jobs stopped at once settle on the first attempt, restart mid-job, interrupted deploy | `make integration` | testnet |
@@ -310,7 +345,10 @@ The UI was driven against testnet from `docker compose up`, both in headless Chr
 with WebGL (SwiftShader) and in a browser without WebGL (2D fallback). Covered: order,
 auto-signing, pause on withheld payment and resume, page reload mid-job, stop, demo
 close_start, a server container restart mid-job, and server-down errors. Every run
-closed on-chain with the expected amounts and no console errors.
+closed on-chain with the expected amounts and no console errors. The G-code flow was
+driven the same way: sample upload, printing, reload mid-job, Stop during layer 5
+(the operator got exactly layers 1-4 on-chain), once with the simulator and once with
+`PAYPRINT_PRINTER=moonraker` against a fake Moonraker (layers sent, stop sequence run).
 
 The wallet flow was driven the same way, with a test stub standing in for the
 extension: it answers the wallet SDK's `postMessage` protocol and signs with a
@@ -327,9 +365,16 @@ real Varial extension was not driven by automation.
 
 Stated plainly, so nothing here is mistaken for production-ready:
 
-* **Printer is simulated.** `printer.Simulator` waits `PAYPRINT_LAYER_TIME` per
-  layer. A real driver (OctoPrint/Moonraker, G-code per layer) would implement the
-  same `Printer` interface. Models are two built-in parametric shapes, not STL slicing.
+* **The printer is simulated by default.** `printer.Simulator` waits
+  `PAYPRINT_LAYER_TIME` per layer. The Moonraker adapter for real Klipper printers is
+  tested against a fake Moonraker only, not on hardware yet. It streams G-code
+  through the API, so the printer stops briefly at every layer end (`M400`) and
+  while the next layer is signed; a production driver would rather upload the file
+  and gate layers with a Klipper macro. After a server restart mid-layer, that layer
+  is sent again from its start.
+* **G-code, not STL.** Upload a file sliced for your printer; there is no slicing on
+  the server. Arcs (`G2`/`G3`) are timed as straight moves, and the time estimate
+  ignores acceleration and heating, which only shifts prices slightly.
 * **Demo payer mode holds a payer key.** In the default mode the server creates a
   payer account per job with friendbot, deploys the channel from it and stores that
   testnet secret in SQLite (used only for the demo `close_start` button). The

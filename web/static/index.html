@@ -57,8 +57,11 @@
         <select id="model" class="visually-hidden" aria-label="Model">
           <option value="cube">Cube 40 mm</option>
           <option value="vase">Vase 60 mm</option>
+          <option value="gcode">Your G-code</option>
         </select>
-        <div id="modelCards" class="choices two" role="radiogroup" aria-label="Model"></div>
+        <div id="modelCards" class="choices three" role="radiogroup" aria-label="Model"></div>
+        <input type="file" id="gcodeFile" accept=".gcode,.gco,.g,text/x-gcode" hidden>
+        <div class="hint" id="gcodeHint" hidden>Sliced in any slicer, plain-text G-code up to 20 MB. No file at hand? <a href="#" id="sampleLink">Use a sample cup</a>.</div>
         <div id="quote" class="quote">Loading prices...</div>
 
         <fieldset class="payer" id="payerBox">
