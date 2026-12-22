@@ -9,11 +9,13 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -68,6 +70,59 @@ func TestTestnetFullCycle(t *testing.T) {
 		if r.Reason != "client_stop" || r.Paid != 3*1_800_000 || r.Refund != 36_000_000-r.Paid || r.CloseTx == "" {
 			t.Fatalf("%+v", r)
 		}
+	})
+
+	// Several jobs settling at the same moment all close from the operator's
+	// account; each close must land on its first attempt (no two
+	// transactions with the same sequence number).
+	t.Run("parallel stops settle on the first attempt", func(t *testing.T) {
+		const n = 3
+		ids := make([]string, n)
+		for i := range ids {
+			j, err := c.Create(ctx, "cube")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids[i] = j.ID
+		}
+		var wg sync.WaitGroup
+		errs := make(chan error, 2*n)
+		each := func(f func(id string) error) {
+			for _, id := range ids {
+				wg.Add(1)
+				go func() { defer wg.Done(); errs <- f(id) }()
+			}
+			wg.Wait()
+			for len(errs) > 0 {
+				if err := <-errs; err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		each(func(id string) error { // opened together, too
+			j, err := c.Open(ctx, id)
+			if err != nil {
+				return err
+			}
+			if _, err := c.PayNext(ctx, j); err != nil {
+				return err
+			}
+			_, err = c.WaitFor(ctx, id, "layer 1 printed", func(j demo.Job) bool { return j.PrintedLayers >= 1 })
+			return err
+		})
+		t0 := time.Now()
+		each(func(id string) error { _, err := c.Stop(ctx, id); return err })
+		each(func(id string) error {
+			j, err := c.WaitFor(ctx, id, "closed", func(j demo.Job) bool { return j.State == "closed" })
+			if err != nil {
+				return err
+			}
+			if j.CloseTx == "" || j.CloseAttempts != 1 || j.Charged != 1_800_000 { // close_attempts counts the successful one too
+				return fmt.Errorf("job %s: close tx %q, attempts %d, charged %d", id, j.CloseTx, j.CloseAttempts, j.Charged)
+			}
+			return nil
+		})
+		t.Logf("%d jobs stopped together settled in %s", n, time.Since(t0).Round(time.Second))
 	})
 
 	t.Run("wallet payer: own key opens, own key calls close_start", func(t *testing.T) {

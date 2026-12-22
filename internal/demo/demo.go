@@ -58,6 +58,7 @@ type Job struct {
 	CloseTx       string    `json:"close_tx"`
 	CloseStart    uint32    `json:"close_start_effective_ledger"`
 	LastError     string    `json:"last_error"`
+	CloseAttempts int       `json:"close_attempts"`
 	WalletTx      *WalletTx `json:"wallet_tx"`
 }
 
