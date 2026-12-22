@@ -44,11 +44,19 @@ Requirements: Docker with Compose v2, and internet access to Stellar testnet
 docker compose up
 ```
 
-Then open **http://localhost:8080**, pick a model and press **Start**. If port 8080
-is taken, use `PAYPRINT_PORT=8090 docker compose up`.
+The first start builds the image (a minute or two) and creates the operator account on
+testnet. Then open **http://localhost:8080**, pick a model and press **Start**. If port
+8080 is taken, use `PAYPRINT_PORT=8090 docker compose up` and open that port instead.
+
+**Environment variables:** none are required, and no secrets are needed. Optional
+settings (layer time, pause/stop timeouts, port, the operator's testnet seed) are listed
+with their defaults in [`.env.example`](.env.example). Copy it to `.env` to change them;
+see [Configuration](#configuration).
 
 **One-command demo without a browser** (full scenario on testnet, prints the
-transaction hashes and checks the on-chain result):
+transaction hashes and checks the on-chain result). It starts its own server with a
+temporary database, so it does not need `docker compose up` and does not touch it; run
+it in another terminal if the server is up:
 
 ```bash
 docker compose run --rm --entrypoint demo payprint
@@ -82,6 +90,16 @@ Other commands:
 > That is acceptable only because testnet XLM is free; with real money the payer
 > deploys the channel from their own wallet (see [Limitations](#limitations-and-what-is-mocked)).
 > The code refuses any network passphrase other than testnet.
+
+### Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `port is already allocated` | Port 8080 is in use: `PAYPRINT_PORT=8090 docker compose up` |
+| Start fails with a friendbot or RPC error | Public testnet services are down or rate limiting. Wait a minute and press **Retry**; `curl https://friendbot.stellar.org` shows whether friendbot answers |
+| Explorer links in this README return "not found" | Testnet was reset. `make demo` produces fresh hashes; the server re-uploads the contract wasm on start |
+| "This browser does not support WebCrypto Ed25519" | Use Chrome 137+, Firefox 129+ or Safari 17+, over `http://localhost` or https |
+| No 3D view, a flat profile instead | WebGL is unavailable in this browser; the 2D fallback shows the same state |
 
 ## What happens on-chain
 
