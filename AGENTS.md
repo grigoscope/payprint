@@ -1,7 +1,8 @@
 # AGENTS.md
 
 Instructions for running and checking PayPrint, for people and coding agents.
-Everything runs on **Stellar testnet** only; no secrets or wallets are needed.
+Everything runs on **Stellar testnet** only; no secrets or wallets are needed (the
+UI can optionally use the Varial browser wallet on Testnet; the default demo payer needs none).
 
 ## Run
 
@@ -43,5 +44,8 @@ make integration   # testnet: full cycle, restart recovery, interrupted deploy (
 - Amounts are integer stroops everywhere. Never use floats for money.
 - The code refuses any network other than testnet; keep it that way.
 - Never commit `.env` or seeds. The operator seed is generated into the SQLite volume.
+- Wallet flow: the server builds unsigned transactions, the wallet signs, and the server
+  submits only a transaction whose hash matches (`chain.SubmitSigned`). Never accept
+  or store payer secrets in that flow.
 - Known limitations (simulated printer, server-held demo payer key, unaudited contract)
   are listed in README.md, "Limitations and what is mocked".

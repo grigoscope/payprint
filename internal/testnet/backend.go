@@ -157,10 +157,65 @@ func (b *Backend) Open(ctx context.Context, jobID string, key [32]byte, deposit 
 const kvPendingOpen = "pending_open:"
 
 type pendingOpen struct {
-	FunderSecret string `json:"funder_secret"`
+	FunderSecret string `json:"funder_secret,omitempty"` // demo payer only
+	Payer        string `json:"payer,omitempty"`         // wallet payer address
 	ChannelID    string `json:"channel_id"`
 	Deposit      int64  `json:"deposit"`
 }
+
+// PrepareOpen implements service.WalletOpener: it builds the deploy
+// transaction with the payer's account as source, deployer and funder.
+func (b *Backend) PrepareOpen(ctx context.Context, payer string, key [32]byte, deposit int64) (service.PreparedOpen, error) {
+	id, tx, err := b.c.BuildDeploy(ctx, chain.ChannelParams{
+		WasmHash: b.wasmHash, Token: b.token, From: payer, CommitmentKey: key,
+		To: b.recipient.Address(), Amount: deposit, RefundWaitingPeriod: b.refundWait,
+	})
+	if err != nil {
+		return service.PreparedOpen{}, err
+	}
+	return service.PreparedOpen{Payer: payer, ChannelID: id, TxXDR: tx.XDR, TxHash: tx.Hash, Deposit: deposit}, nil
+}
+
+// SubmitOpen implements service.WalletOpener.
+func (b *Backend) SubmitOpen(ctx context.Context, jobID string, p service.PreparedOpen, signedTx string) (service.OpenResult, error) {
+	pending, _ := json.Marshal(pendingOpen{Payer: p.Payer, ChannelID: p.ChannelID, Deposit: p.Deposit})
+	if err := b.st.SetKV(ctx, kvPendingOpen+jobID, string(pending)); err != nil {
+		return service.OpenResult{}, err
+	}
+	res, err := b.c.SubmitSigned(ctx, signedTx, p.TxHash)
+	if err != nil {
+		return service.OpenResult{}, err
+	}
+	b.log.Info("deployed channel from payer wallet", "job", jobID, "channel", p.ChannelID, "payer", p.Payer, "tx", res.Hash, "deposit", p.Deposit)
+	return service.OpenResult{
+		ChannelID: p.ChannelID, Funder: p.Payer, Recipient: b.recipient.Address(), TxHash: res.Hash,
+		Ledger: res.Ledger, RefundWaitingPeriod: b.refundWait,
+	}, nil
+}
+
+// PayerFunctions are the channel functions a payer may call from a wallet.
+var PayerFunctions = map[string]bool{"close_start": true, "refund": true}
+
+// PreparePayerCall builds an unsigned call of a payer-side channel function
+// (close_start or refund) for the payer's wallet.
+func (b *Backend) PreparePayerCall(ctx context.Context, payer, channelID, fn string) (chain.UnsignedTx, error) {
+	if !PayerFunctions[fn] {
+		return chain.UnsignedTx{}, fmt.Errorf("unsupported payer function %q", fn)
+	}
+	return b.c.BuildInvoke(ctx, payer, channelID, fn)
+}
+
+// SubmitSigned sends a wallet-signed transaction that must match wantHash.
+func (b *Backend) SubmitSigned(ctx context.Context, signedTx, wantHash string) (string, error) {
+	res, err := b.c.SubmitSigned(ctx, signedTx, wantHash)
+	return res.Hash, err
+}
+
+// Fund funds a testnet account with friendbot (no-op if it exists).
+func (b *Backend) Fund(ctx context.Context, address string) error { return b.c.Fund(ctx, address) }
+
+// Passphrase is the network passphrase wallets must sign for.
+func (b *Backend) Passphrase() string { return b.c.Passphrase() }
 
 // RecoverOpen implements service.OpenRecoverer: after a crash during Open,
 // it checks whether the channel was deployed and funded anyway.
@@ -176,9 +231,13 @@ func (b *Backend) RecoverOpen(ctx context.Context, jobID string) (service.OpenRe
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
 		return service.OpenResult{}, false, err
 	}
-	funder, err := keypair.ParseFull(p.FunderSecret)
-	if err != nil {
-		return service.OpenResult{}, false, err
+	funderAddr := p.Payer
+	if p.FunderSecret != "" {
+		funder, err := keypair.ParseFull(p.FunderSecret)
+		if err != nil {
+			return service.OpenResult{}, false, err
+		}
+		funderAddr = funder.Address()
 	}
 	bal, err := b.c.ReadI128(ctx, b.recipient.Address(), p.ChannelID, "balance")
 	if err != nil {
@@ -192,7 +251,7 @@ func (b *Backend) RecoverOpen(ctx context.Context, jobID string) (service.OpenRe
 		return service.OpenResult{}, false, fmt.Errorf("recovered channel %s holds %d, expected %d", p.ChannelID, bal, p.Deposit)
 	}
 	return service.OpenResult{
-		ChannelID: p.ChannelID, Funder: funder.Address(), Recipient: b.recipient.Address(),
+		ChannelID: p.ChannelID, Funder: funderAddr, Recipient: b.recipient.Address(),
 		RefundWaitingPeriod: b.refundWait, FunderSecret: p.FunderSecret,
 	}, true, nil
 }

@@ -86,8 +86,8 @@ func run(server string, layers int, verbose bool) error {
 	}
 	results = append(results, r1)
 
-	fmt.Fprintln(out, "\n[2] 2 layers paid, then the payer calls close_start on-chain")
-	r2, err := demo.PayerCloseStart(ctx, c, ch, recipient, 2)
+	fmt.Fprintln(out, "\n[2] the payer opens the channel from their own key (like a wallet), pays 2 layers, then calls close_start")
+	r2, err := demo.WalletPayer(ctx, c, ch, recipient, 2)
 	if err != nil {
 		return err
 	}

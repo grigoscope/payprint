@@ -38,6 +38,8 @@ paths:
                       recipient: { type: string, description: Printer operator account (G...) }
                       printer: { type: string, example: simulator }
                       wasm_hash: { type: string }
+                      wallet: { type: boolean, description: Payer wallet flow available }
+                      network_passphrase: { type: string, description: Network wallets must sign for }
                       explorer: { type: string }
   /models:
     get:
@@ -97,10 +99,15 @@ paths:
       operationId: openChannel
       summary: Open the payment channel for the client's commitment key
       description: |
-        Deploys a one-way-channel contract on testnet with deposit = full job price.
-        Blocks until the deploy transaction is confirmed (usually 5-15 s).
-        In the demo the server creates and funds the payer account with friendbot (testnet only).
-        Idempotent for the same key; a different key afterwards is 409.
+        Without `payer` (demo payer): deploys a one-way-channel contract on testnet with deposit = full
+        job price, from an account the server creates and funds with friendbot (testnet only). Blocks until
+        the deploy transaction is confirmed (usually 5-15 s). Idempotent for the same key; a different key
+        afterwards is 409.
+
+        With `payer` (wallet): builds, but does not send, the deploy transaction with the payer's account as
+        source, deployer and funder. The job moves to `awaiting_signature` and `wallet_tx` holds the unsigned
+        transaction. Sign it in the wallet and send it to `/jobs/{id}/channel/submit`. Calling again builds a
+        fresh transaction (for example after the old one expired; it is valid for 5 minutes).
       requestBody:
         required: true
         content:
@@ -111,12 +118,113 @@ paths:
               additionalProperties: false
               properties:
                 commitment_key: { type: string, pattern: "^[0-9a-f]{64}$", description: "ed25519 public key, hex" }
+                payer: { type: string, description: "Payer's account (G...) for the wallet flow" }
       responses:
-        "200": { description: Channel open (or already open), content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "200": { description: "Channel open (or already open); with payer: job awaiting the signature, see wallet_tx", content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
         "202": { description: Another request is opening the channel right now, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
         "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
+        "422": { description: "payer_account_not_found (fund it with friendbot) or simulation_failed (usually not enough balance)", $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+  /jobs/{id}/channel/submit:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      operationId: submitChannel
+      summary: Submit the wallet-signed channel deploy transaction
+      description: |
+        The transaction must be exactly the one in `wallet_tx` (same hash) and signed. The server sends it and
+        waits for the result. Repeating after the channel is open returns the job unchanged.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [signed_tx]
+              additionalProperties: false
+              properties:
+                signed_tx: { type: string, description: Base64 transaction envelope XDR signed by the payer }
+      responses:
+        "200": { description: Channel open, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { description: "bad_signed_tx: not the prepared transaction, not signed, or not decodable", $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+  /jobs/{id}/payer-tx:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      operationId: preparePayerTx
+      summary: Build a payer-side channel call (close_start or refund) for the payer's wallet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [function]
+              additionalProperties: false
+              properties:
+                function: { type: string, enum: [close_start, refund] }
+      responses:
+        "200": { description: Unsigned transaction, content: { application/json: { schema: { $ref: "#/components/schemas/WalletTx" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+  /jobs/{id}/payer-tx/submit:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      operationId: submitPayerTx
+      summary: Submit the last payer-side call built for this job, signed in the wallet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [signed_tx]
+              additionalProperties: false
+              properties:
+                signed_tx: { type: string }
+      responses:
+        "200":
+          description: Submitted and confirmed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tx: { type: string }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+  /testnet/fund:
+    post:
+      operationId: fundTestnetAccount
+      summary: Fund a testnet account with friendbot (no-op if it exists)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [address]
+              additionalProperties: false
+              properties:
+                address: { type: string, description: "Account address (G...)" }
+      responses:
+        "200":
+          description: Funded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  funded: { type: boolean }
+                  address: { type: string }
+        "400": { $ref: "#/components/responses/Error" }
         "502": { $ref: "#/components/responses/Error" }
   /jobs/{id}/pay:
     parameters: [{ $ref: "#/components/parameters/id" }]
@@ -238,7 +346,15 @@ components:
           type: string
           enum: [bad_request, unknown_model, not_found, conflict, busy, bad_commitment_key, chain_error, bad_amount,
                  bad_signature_encoding, not_accepting_payments, amount_not_increasing, amount_exceeds_deposit,
-                 wrong_amount, bad_signature, internal]
+                 wrong_amount, bad_signature, internal, bad_payer, wallet_unsupported, payer_account_not_found,
+                 bad_signed_tx, simulation_failed, friendbot_error]
+    WalletTx:
+      type: object
+      properties:
+        xdr: { type: string, description: Unsigned base64 transaction envelope XDR }
+        hash: { type: string, description: Transaction hash (hex) the server will accept }
+        network_passphrase: { type: string }
+        channel_id: { type: string }
     Layer:
       type: object
       properties:
@@ -259,7 +375,7 @@ components:
       properties:
         id: { type: string }
         model: { type: string }
-        state: { type: string, enum: [new, opening, ready, printing, paused, closing, closed] }
+        state: { type: string, enum: [new, awaiting_signature, opening, ready, printing, paused, closing, closed] }
         reason: { type: string, enum: [completed, client_stop, payment_timeout, payer_close_start] }
         layer_count: { type: integer }
         layers: { type: array, items: { $ref: "#/components/schemas/Layer" } }
@@ -281,6 +397,7 @@ components:
         close_attempts: { type: integer }
         close_start_effective_ledger: { type: integer }
         last_error: { type: string }
+        wallet_tx: { $ref: "#/components/schemas/WalletTx", description: Set while the deploy waits for the payer's signature }
         links:
           type: object
           properties:

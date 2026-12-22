@@ -49,6 +49,18 @@ The first start builds the image (a minute or two) and creates the operator acco
 testnet. Then open **http://localhost:8080**, pick a model and press **Start**. If port
 8080 is taken, use `PAYPRINT_PORT=8090 docker compose up` and open that port instead.
 
+**Who pays the deposit.** Two options in the UI:
+
+* **Demo payer** (default, nothing to install): the server funds a throwaway testnet
+  account with friendbot and deploys the channel from it.
+* **My wallet**: install the [Varial](https://github.com/stellar/freighter) browser wallet
+  (formerly Freighter), switch it to **Testnet**, press **Connect wallet**, then
+  **Fund with testnet friendbot** if the account is new. On **Start** the server builds
+  the channel deploy transaction with your account as the source, Varial shows it and
+  you sign it; the server checks it is exactly the transaction it built and submits
+  it. Your account key never leaves the wallet. `close_start` is also signed in the
+  wallet.
+
 **Environment variables:** none are required, and no secrets are needed. Optional
 settings (layer time, pause/stop timeouts, port, the operator's testnet seed) are listed
 with their defaults in [`.env.example`](.env.example). Copy it to `.env` to change them;
@@ -70,10 +82,12 @@ two scenarios:
    while it prints. The channel is closed with the layer-4 signature: the operator
    receives 4 layers' worth, and the aborted layer 5 and the rest go back to the
    customer.
-2. The customer pays 2 layers, then the **payer calls `close_start`** on-chain (an
-   attempt to reclaim the deposit unilaterally). The operator's watcher sees the
-   event and closes the channel with the latest signature before the waiting
-   period ends.
+2. **Wallet payer:** the payer opens the channel from their own key, the way the
+   wallet flow does (server builds the transaction, the payer signs, the server
+   submits). They pay 2 layers, then sign **`close_start`** themselves (an attempt to
+   reclaim the deposit unilaterally). The server never holds this key, and its
+   watcher still sees the event and closes the channel with the latest signature
+   before the waiting period ends.
 
 Both end with a check on-chain that the contract's `withdrawn` equals what was
 signed and its `balance` is 0.
@@ -88,11 +102,11 @@ Other commands:
 | `make run` | Server without Docker (`go build` + `./bin/payprint`) |
 | `make lint` | gofmt, go vet (CI also runs staticcheck) |
 
-> **Testnet only.** For the demo the **server creates and funds a throwaway payer
-> account with friendbot** and deploys the channel from it, so you need no wallet.
-> That is acceptable only because testnet XLM is free; with real money the payer
-> deploys the channel from their own wallet (see [Limitations](#limitations-and-what-is-mocked)).
-> The code refuses any network passphrase other than testnet.
+> **Testnet only.** With the default demo payer the **server creates and funds a
+> throwaway payer account with friendbot** and deploys the channel from it, so you
+> need no wallet. That is acceptable only because testnet XLM is free; the wallet
+> option is the flow for real money. The code refuses any network passphrase other
+> than testnet.
 
 ### Troubleshooting
 
@@ -103,6 +117,9 @@ Other commands:
 | Explorer links in this README return "not found" | Testnet was reset. `make demo` produces fresh hashes; the server re-uploads the contract wasm on start |
 | "This browser does not support WebCrypto Ed25519" | Use Chrome 137+, Firefox 129+ or Safari 17+, over `http://localhost` or https |
 | No 3D view, a flat profile instead | WebGL is unavailable in this browser; the 2D fallback shows the same state |
+| "No Varial / Freighter wallet extension found" | Install the extension and reload, or use the demo payer |
+| "The wallet is on PUBLIC; switch it to Testnet" | In Varial choose the Testnet network, then connect again |
+| "payer account does not exist on testnet yet" | Press **Fund with testnet friendbot** |
 
 ## What happens on-chain
 
@@ -113,8 +130,16 @@ sequenceDiagram
     participant C as one-way-channel contract (testnet)
     B->>S: POST /jobs {model}  → layers + prices
     B->>B: generate ed25519 commitment key (stays in browser)
-    B->>S: POST /jobs/{id}/channel {public key}
-    S->>C: deploy channel, deposit = full price (demo payer account)
+    alt wallet payer
+        B->>S: POST /jobs/{id}/channel {public key, payer}
+        S-->>B: unsigned deploy tx (source = payer)
+        B->>B: Varial wallet signs it
+        B->>S: POST /jobs/{id}/channel/submit {signed tx}
+        S->>C: submit (only if its hash is the prepared one): deploy, deposit = full price
+    else demo payer
+        B->>S: POST /jobs/{id}/channel {public key}
+        S->>C: deploy channel, deposit = full price (server-funded testnet account)
+    end
     loop every layer
         B->>B: sign commitment(cumulative price through layer N)
         B->>S: POST /jobs/{id}/pay {amount, signature}
@@ -163,6 +188,14 @@ paid out only the 4 printed layers.
 | Scenario | Channel | Transactions | Result |
 |---|---|---|---|
 | Stop during layer 5 of 20 | [`CALGY2KO…WF5D`](https://stellar.expert/explorer/testnet/contract/CALGY2KOMDBFLGF63A5VDOSEOMEBOTKXE3HHFOWMDD7NPN4FIPOJWF5D) | open [`278ef8ff…cd45`](https://stellar.expert/explorer/testnet/tx/278ef8ff0b97cdbcf3629677b55c934ead5c9fc06a3264b17d100e7b66dccd45), close [`7fd3e61f…8d39e`](https://stellar.expert/explorer/testnet/tx/7fd3e61f01b6c10cd7d5e00c15ec288d84344c3d3d52b3186415c34656b8d39e) | on-chain `withdrawn` 0.72 XLM (signed 0.9), payer refund 2.88 XLM |
+
+Wallet payer, `make demo` on 2026-12-22 (UTC), log in [`docs/demo-wallet.log`](docs/demo-wallet.log):
+the server built the deploy and `close_start` transactions, the payer's own key signed
+both (as a wallet would), and the server never held that key.
+
+| Scenario | Channel | Transactions | Result |
+|---|---|---|---|
+| Wallet payer: open, 2 layers, payer `close_start` | [`CCAHXERH…E7PM7`](https://stellar.expert/explorer/testnet/contract/CCAHXERHPYAWOABHBJ6ZEIZSK46K4JN2Y27SDVM2XGVCLFX2BBIE7PM7) | open [`d57c47bd…ee45`](https://stellar.expert/explorer/testnet/tx/d57c47bd42818d9ba66124d8d44b7e508822d663d16742a37bb3999ba0b1ee45), close_start [`da8be7f8…102b`](https://stellar.expert/explorer/testnet/tx/da8be7f8edc1e6b69aa85f75a088ad5c26bb5214181bf644dae2e23402a9102b), close [`49a73f8a…0d27`](https://stellar.expert/explorer/testnet/tx/49a73f8a7b1c52cb8ed33fa63ae016adfecd3b871a0b03700434882b44690d27) | funder = payer `GCZHXSAD…PA6O`; operator 0.36 XLM, payer refund 3.24 XLM |
 
 Stellar testnet is reset from time to time. After a reset these links stop
 resolving, but `make demo` produces fresh ones, and the server re-uploads the wasm
@@ -213,7 +246,7 @@ internal/chain      Soroban client on go-stellar-sdk: deploy, invoke, simulate, 
 internal/testnet    service.Channels on testnet + close_start watcher
 internal/printer    Printer interface; Simulator is the only implementation
 internal/app        wiring shared by server, demo and integration test
-web/static          index.html, app.js, commitment.js, keystore.js, scene.js (Three.js), flatscene.js (2D fallback)
+web/static          index.html, app.js, commitment.js, keystore.js, wallet.js (Varial), scene.js (Three.js), flatscene.js (2D fallback)
 contracts           channel.wasm (pinned upstream build), SOURCE.md
 integration         testnet tests (build tag `integration`)
 ```
@@ -225,14 +258,17 @@ API (full spec in [`openapi.yaml`](openapi.yaml)):
 | GET | `/health` | status, operator account, timing |
 | GET | `/models` | price list for quoting |
 | POST | `/jobs` | `{model: cube\|vase}` → layers and prices |
-| POST | `/jobs/{id}/channel` | `{commitment_key}` → deploys the channel |
+| POST | `/jobs/{id}/channel` | `{commitment_key}` → deploys the channel (demo payer); `{commitment_key, payer}` → unsigned deploy tx for the payer's wallet |
+| POST | `/jobs/{id}/channel/submit` | `{signed_tx}` → submits the wallet-signed deploy tx |
+| POST | `/jobs/{id}/payer-tx`, `/jobs/{id}/payer-tx/submit` | build / submit a wallet-signed `close_start` or `refund` |
+| POST | `/testnet/fund` | `{address}` → friendbot funding for a wallet account |
 | POST | `/jobs/{id}/pay` | `{amount, signature}` for the next layer |
 | POST | `/jobs/{id}/stop` | stop and close with the last signature |
 | GET | `/jobs/{id}` | state |
 | GET | `/jobs/{id}/events` | SSE: progress and payments |
 | POST | `/demo/jobs/{id}/payer-close-start` | demo only: the server, as payer, calls `close_start` |
 
-The UI is a static page (vanilla JS, three.js r188 vendored). The commitment
+The UI is a static page (vanilla JS, three.js r188 and the Varial wallet SDK vendored). The commitment
 private key is a non-extractable WebCrypto Ed25519 key kept in IndexedDB, so it
 survives a reload and never leaves the browser. It needs a browser with WebCrypto
 Ed25519 (Chrome 137+, Firefox 129+, Safari 17+). Without WebGL it falls back to a
@@ -253,7 +289,8 @@ Secrets are never logged or returned by the API, and `.env` is git-ignored.
 | Payment rules, all rejections | `internal/job`, `internal/service` (each rejection rule) | no |
 | Pause, timeout, stop, close retry, restart recovery, concurrency | `internal/service` with a test-only fake chain (`internal/fakechain`) | no |
 | HTTP API, error codes, SSE replay | `internal/api` | no |
-| Full cycle, payer close_start, restart mid-job, interrupted deploy | `make integration` | testnet |
+| Wallet open: build, sign, hash check, submit; recovery if the send times out | `internal/service`, `internal/api` | no |
+| Full cycle, wallet payer (open and close_start from the payer's own key), unfunded payer and foreign signature refused, payer close_start, restart mid-job, interrupted deploy | `make integration` | testnet |
 | Browser-less end-to-end | `make demo` / container demo | testnet |
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs gofmt, go vet,
@@ -269,6 +306,15 @@ auto-signing, pause on withheld payment and resume, page reload mid-job, stop, d
 close_start, a server container restart mid-job, and server-down errors. Every run
 closed on-chain with the expected amounts and no console errors.
 
+The wallet flow was driven the same way, with a test stub standing in for the
+extension: it answers the wallet SDK's `postMessage` protocol and signs with a
+throwaway testnet key outside the page. Covered: connect, network check, friendbot
+funding, deposit signed in the "wallet", printing, `close_start` signed in the
+"wallet", and the operator's close. The stub is not part of the repository, and the
+real Varial extension was not driven by automation.
+
+![Wallet mode: the deposit was signed in the wallet; the channel's funder is the connected account](docs/img/ui-wallet.png)
+
 ![Full page after Stop (defect) during layer 5 of 20: 4 layers printed (gold, the last one marked red), 5 signed; the aborted layer is not charged, so the operator gets 0.72 XLM and 2.88 XLM is refunded; unpaid layers are a wireframe](docs/img/ui-3d-stopped.png)
 
 ## Limitations and what is mocked
@@ -278,12 +324,14 @@ Stated plainly, so nothing here is mistaken for production-ready:
 * **Printer is simulated.** `printer.Simulator` waits `PAYPRINT_LAYER_TIME` per
   layer. A real driver (OctoPrint/Moonraker, G-code per layer) would implement the
   same `Printer` interface. Models are two built-in parametric shapes, not STL slicing.
-* **The server plays the payer on testnet.** It creates a payer account per job
-  with friendbot and deploys the channel from it, and it stores that payer's
-  testnet secret in SQLite (used only for the demo `close_start` button). In
-  production the customer's wallet would deploy the channel and send the
-  channel id; the server would never hold payer keys. The commitment key is
-  already generated and kept in the browser.
+* **Demo payer mode holds a payer key.** In the default mode the server creates a
+  payer account per job with friendbot, deploys the channel from it and stores that
+  testnet secret in SQLite (used only for the demo `close_start` button). The
+  wallet mode has no such key: the payer signs the deposit and `close_start` in
+  Varial. The commitment key is generated and kept in the browser in both modes.
+* **Wallet transactions are built by the server.** The wallet shows the deploy
+  transaction (recipient, amount, contract) for the payer to check before signing;
+  the server only submits a transaction whose hash matches the one it built.
 * **The contract is not audited** (upstream says so), and neither is this code.
 * **API is unauthenticated.** Job ids are random 64-bit values. Anyone who knows an
   id can read the job or stop it. Stopping is harmless to the customer's money
@@ -291,7 +339,8 @@ Stated plainly, so nothing here is mistaken for production-ready:
   signature by the commitment key for `stop`.
 * **If nothing was paid**, the operator has no signature to close with. The payer
   reclaims the deposit with `close_start` and, after the waiting period, `refund`,
-  as the contract intends; the demo does not automate that.
+  as the contract intends. A wallet payer can build both through
+  `POST /jobs/{id}/payer-tx`; the UI has a button only for `close_start`.
 * **Granularity is one layer.** A stop during the first layer still charges that
   layer (there is no earlier signature to settle on). A partly printed layer is
   never charged pro rata.
@@ -310,3 +359,5 @@ Stated plainly, so nothing here is mistaken for production-ready:
 PayPrint is Apache-2.0 ([LICENSE](LICENSE)). `contracts/channel.wasm` is built
 unmodified from stellar-experimental/one-way-channel (Apache-2.0).
 `web/static/vendor/three` is three.js r188 (MIT, license file alongside).
+`web/static/vendor/varial` is the Varial wallet SDK, `@stellar/varial-sdk` 7.0.0
+(Apache-2.0, license and notice alongside), copied unmodified.

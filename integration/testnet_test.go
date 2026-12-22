@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http/httptest"
@@ -15,6 +16,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/stellar/go-stellar-sdk/keypair"
 
 	"github.com/grigoscope/payprint/internal/app"
 	"github.com/grigoscope/payprint/internal/demo"
@@ -64,6 +67,51 @@ func TestTestnetFullCycle(t *testing.T) {
 		}
 		if r.Reason != "client_stop" || r.Paid != 3*1_800_000 || r.Refund != 36_000_000-r.Paid || r.CloseTx == "" {
 			t.Fatalf("%+v", r)
+		}
+	})
+
+	t.Run("wallet payer: own key opens, own key calls close_start", func(t *testing.T) {
+		r, err := demo.WalletPayer(ctx, c, a.Chain, recipient, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Reason != "payer_close_start" || r.Withdrawn != 2*1_800_000 || r.CloseTx == "" || r.CloseStartTx == "" {
+			t.Fatalf("%+v", r)
+		}
+	})
+
+	t.Run("wallet: unfunded payer and a foreign signature are refused", func(t *testing.T) {
+		j, err := c.Create(ctx, "cube")
+		if err != nil {
+			t.Fatal(err)
+		}
+		payer := keypair.MustRandom()
+		_, err = c.OpenWallet(ctx, j.ID, payer)
+		var apiErr *demo.APIError
+		if !errors.As(err, &apiErr) || apiErr.Code != "payer_account_not_found" {
+			t.Fatalf("unfunded payer: %v", err)
+		}
+		if err := c.Fund(ctx, payer.Address()); err != nil {
+			t.Fatal(err)
+		}
+		// Built for the payer but signed by someone else: refused before sending.
+		_, err = c.OpenWalletSignedBy(ctx, j.ID, payer.Address(), keypair.MustRandom())
+		if !errors.As(err, &apiErr) || apiErr.Code != "bad_signed_tx" {
+			t.Fatalf("foreign signature: %v", err)
+		}
+		// The job still waits for the payer, and the payer's own signature works.
+		got, err := c.Get(ctx, j.ID)
+		if err != nil || got.State != "awaiting_signature" {
+			t.Fatalf("after foreign signature: %v %+v", err, got)
+		}
+		if got, err = c.OpenWallet(ctx, j.ID, payer); err != nil || got.State != "ready" || got.Funder != payer.Address() {
+			t.Fatalf("payer signature after a refused one: %v %+v", err, got)
+		}
+		if _, err := c.Stop(ctx, j.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.WaitFor(ctx, j.ID, "closed", func(j demo.Job) bool { return j.State == "closed" }); err != nil {
+			t.Fatal(err)
 		}
 	})
 

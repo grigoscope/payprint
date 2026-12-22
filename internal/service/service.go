@@ -30,6 +30,26 @@ type Channels interface {
 	VerifyCommitment(pub []byte, channelID string, amount int64, sig []byte) error
 }
 
+// WalletOpener is implemented by backends where the payer deploys the
+// channel from their own wallet: the server builds the transaction, the
+// wallet signs it, the server checks and submits it. The server never holds
+// the payer's key.
+type WalletOpener interface {
+	PrepareOpen(ctx context.Context, payer string, commitmentKey [32]byte, deposit int64) (PreparedOpen, error)
+	// SubmitOpen sends the signed deploy transaction. It must record what it
+	// needs for RecoverOpen before sending.
+	SubmitOpen(ctx context.Context, jobID string, p PreparedOpen, signedTx string) (OpenResult, error)
+}
+
+// PreparedOpen is an unsigned channel deploy transaction for a payer.
+type PreparedOpen struct {
+	Payer     string
+	ChannelID string
+	TxXDR     string
+	TxHash    string
+	Deposit   int64
+}
+
 // OpenRecoverer is implemented by backends that can tell, after a crash
 // during Open, whether the channel was deployed anyway.
 type OpenRecoverer interface {
@@ -67,6 +87,8 @@ var (
 	ErrNotFound = store.ErrNotFound
 	ErrConflict = errors.New("conflict")
 	ErrBusy     = errors.New("operation in progress")
+	// ErrNoWallet means the backend cannot open channels from a payer wallet.
+	ErrNoWallet = errors.New("wallet payments are not supported by this backend")
 )
 
 // Service owns all job state transitions.
@@ -179,6 +201,7 @@ func (s *Service) finishOpen(ctx context.Context, id string, res OpenResult, rec
 		j.OpenTx, j.OpenLedger, j.RefundWaitingPeriod = res.TxHash, res.Ledger, res.RefundWaitingPeriod
 		j.WaitingSince = s.now()
 		j.LastError = ""
+		j.PendingTx, j.PendingTxHash, j.PendingChannel = "", "", ""
 		return []store.Event{ev("channel_opened", map[string]any{
 			"channel_id": res.ChannelID, "tx": res.TxHash, "deposit": j.Total(), "recovered": recovered,
 			"funder": res.Funder, "recipient": res.Recipient, "refund_waiting_period": res.RefundWaitingPeriod,
@@ -268,6 +291,109 @@ func (s *Service) OpenChannel(ctx context.Context, id string, key [32]byte) (*jo
 	return j, nil
 }
 
+// PrepareWalletOpen builds the channel deploy transaction for the payer's
+// wallet to sign. Calling it again replaces the pending transaction (for
+// example after it expired); a different commitment key is a conflict.
+func (s *Service) PrepareWalletOpen(ctx context.Context, id string, key [32]byte, payer string) (*job.Job, error) {
+	w, ok := s.channels.(WalletOpener)
+	if !ok {
+		return nil, ErrNoWallet
+	}
+	j, err := s.store.GetJob(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkWalletOpen(j, key); err != nil {
+		return j, err
+	}
+	p, err := w.PrepareOpen(ctx, payer, key, j.Total())
+	if err != nil {
+		return j, err
+	}
+	return s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
+		if err := checkWalletOpen(j, key); err != nil {
+			return nil, err
+		}
+		j.State = job.StateSigning
+		j.CommitmentKey = key[:]
+		j.Funder = p.Payer
+		j.PendingTx, j.PendingTxHash, j.PendingChannel = p.TxXDR, p.TxHash, p.ChannelID
+		j.LastError = ""
+		return []store.Event{ev("awaiting_signature", map[string]any{"payer": p.Payer, "channel_id": p.ChannelID, "tx_hash": p.TxHash, "deposit": j.Total()})}, nil
+	})
+}
+
+func checkWalletOpen(j *job.Job, key [32]byte) error {
+	switch j.State {
+	case job.StateNew:
+		return nil
+	case job.StateSigning:
+		if hex.EncodeToString(j.CommitmentKey) != hex.EncodeToString(key[:]) {
+			return fmt.Errorf("%w: job already has a different commitment key", ErrConflict)
+		}
+		return nil
+	case job.StateOpening:
+		return fmt.Errorf("%w: channel is being opened", ErrBusy)
+	}
+	return fmt.Errorf("%w: job is %s, the channel can no longer be opened", ErrConflict, j.State)
+}
+
+// SubmitWalletOpen sends the deploy transaction signed by the payer's
+// wallet. It must be exactly the prepared transaction. If sending fails
+// ambiguously, the backend's recovery decides whether the channel exists.
+func (s *Service) SubmitWalletOpen(ctx context.Context, id, signedTx string) (*job.Job, error) {
+	w, ok := s.channels.(WalletOpener)
+	if !ok {
+		return nil, ErrNoWallet
+	}
+	var p PreparedOpen
+	proceed := false
+	j, err := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
+		switch j.State {
+		case job.StateSigning:
+		case job.StateOpening:
+			return nil, fmt.Errorf("%w: channel is being opened", ErrBusy)
+		case job.StateReady, job.StatePrinting, job.StatePaused:
+			return nil, nil // already open: idempotent
+		default:
+			return nil, fmt.Errorf("%w: job is %s, nothing to submit", ErrConflict, j.State)
+		}
+		p = PreparedOpen{Payer: j.Funder, ChannelID: j.PendingChannel, TxXDR: j.PendingTx, TxHash: j.PendingTxHash, Deposit: j.Total()}
+		j.State = job.StateOpening
+		proceed = true
+		return []store.Event{ev("channel_opening", map[string]any{"commitment_key": hex.EncodeToString(j.CommitmentKey), "deposit": j.Total(), "payer": j.Funder, "tx_hash": j.PendingTxHash})}, nil
+	})
+	if err != nil || !proceed {
+		return j, err
+	}
+	ctx = context.WithoutCancel(ctx)
+	res, subErr := w.SubmitOpen(ctx, id, p, signedTx)
+	if subErr != nil {
+		s.log.Warn("wallet open failed", "job", id, "err", subErr)
+		// The transaction may still have landed (e.g. a timeout while
+		// waiting): ask the backend before letting the client retry.
+		if r, ok := s.channels.(OpenRecoverer); ok {
+			if rec, found, rerr := r.RecoverOpen(ctx, id); rerr == nil && found {
+				res, subErr = rec, nil
+			}
+		}
+	}
+	if subErr != nil {
+		_, err := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
+			j.State = job.StateSigning
+			j.LastError = subErr.Error()
+			return []store.Event{ev("open_failed", map[string]any{"error": subErr.Error()})}, nil
+		})
+		return nil, errors.Join(fmt.Errorf("open channel: %w", subErr), err)
+	}
+	if err := s.finishOpen(ctx, id, res, false); err != nil {
+		return nil, err
+	}
+	s.log.Info("channel opened from wallet", "job", id, "channel", res.ChannelID, "tx", res.TxHash)
+	s.startRunner(id)
+	return s.store.GetJob(ctx, id)
+}
+
 // PaymentError wraps a rejected payment with the rule it broke.
 type PaymentError struct{ Err error }
 
@@ -324,8 +450,9 @@ func (s *Service) Stop(ctx context.Context, id string) (*job.Job, error) {
 			return nil, nil
 		case job.StateOpening:
 			return nil, fmt.Errorf("%w: channel is being opened", ErrBusy)
-		case job.StateNew:
+		case job.StateNew, job.StateSigning:
 			j.State, j.Reason = job.StateClosed, job.ReasonClientStop
+			j.PendingTx = ""
 			return []store.Event{ev("closed", map[string]any{"reason": j.Reason, "paid": int64(0), "refund": int64(0), "note": "no channel was opened"})}, nil
 		}
 		startClose = true

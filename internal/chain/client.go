@@ -173,26 +173,51 @@ func (c *Client) DeployChannel(ctx context.Context, funder *keypair.Full, p Chan
 	if funder.Address() != p.From {
 		return "", TxResult{}, errors.New("funder keypair must match From")
 	}
-	deployer, err := AccountAddress(funder.Address())
+	id, hf, err := c.deployHF(p)
 	if err != nil {
 		return "", TxResult{}, err
+	}
+	res, err := c.submit(ctx, funder, hf)
+	return id, res, err
+}
+
+// BuildDeploy prepares, but does not sign, the transaction that deploys a
+// channel with p.From as the transaction source, deployer and funder. The
+// payer's wallet signs it; see SubmitSigned.
+func (c *Client) BuildDeploy(ctx context.Context, p ChannelParams) (string, UnsignedTx, error) {
+	id, hf, err := c.deployHF(p)
+	if err != nil {
+		return "", UnsignedTx{}, err
+	}
+	tx, err := c.prepare(ctx, p.From, hf, WalletTxTimeout)
+	if err != nil {
+		return "", UnsignedTx{}, err
+	}
+	u, err := c.unsigned(tx)
+	return id, u, err
+}
+
+// deployHF builds the CreateContractV2 host function for a channel deployed
+// by p.From, and returns the channel's contract ID.
+func (c *Client) deployHF(p ChannelParams) (string, xdr.HostFunction, error) {
+	var hf xdr.HostFunction
+	deployer, err := AccountAddress(p.From)
+	if err != nil {
+		return "", hf, err
 	}
 	token, err := ContractAddress(p.Token)
 	if err != nil {
-		return "", TxResult{}, err
+		return "", hf, err
 	}
-	from, err := AccountAddress(p.From)
-	if err != nil {
-		return "", TxResult{}, err
-	}
+	from := deployer
 	to, err := AccountAddress(p.To)
 	if err != nil {
-		return "", TxResult{}, err
+		return "", hf, err
 	}
 	salt := xdr.Uint256(p.Salt)
 	if p.Salt == ([32]byte{}) {
 		if _, err := rand.Read(salt[:]); err != nil {
-			return "", TxResult{}, err
+			return "", hf, err
 		}
 	}
 	preimage := xdr.ContractIdPreimage{
@@ -201,12 +226,12 @@ func (c *Client) DeployChannel(ctx context.Context, funder *keypair.Full, p Chan
 	}
 	id, err := c.contractID(preimage)
 	if err != nil {
-		return "", TxResult{}, err
+		return "", hf, err
 	}
 	wasmHash := xdr.Hash(p.WasmHash)
 	ck := xdr.ScBytes(p.CommitmentKey[:])
 	rwp := xdr.Uint32(p.RefundWaitingPeriod)
-	hf := xdr.HostFunction{
+	hf = xdr.HostFunction{
 		Type: xdr.HostFunctionTypeHostFunctionTypeCreateContractV2,
 		CreateContractV2: &xdr.CreateContractArgsV2{
 			ContractIdPreimage: preimage,
@@ -221,8 +246,7 @@ func (c *Client) DeployChannel(ctx context.Context, funder *keypair.Full, p Chan
 			},
 		},
 	}
-	res, err := c.submit(ctx, funder, hf)
-	return id, res, err
+	return id, hf, nil
 }
 
 // Invoke calls a contract function in a transaction signed by src. All
@@ -247,7 +271,7 @@ func (c *Client) Read(ctx context.Context, source, contractID, fn string, args .
 		return xdr.ScVal{}, fmt.Errorf("load account: %w", err)
 	}
 	op := &txnbuild.InvokeHostFunction{HostFunction: hf}
-	tx, err := c.buildTx(acc, op, txnbuild.MinBaseFee, false)
+	tx, err := c.buildTx(acc, op, txnbuild.MinBaseFee, false, 2*time.Minute)
 	if err != nil {
 		return xdr.ScVal{}, err
 	}
@@ -333,13 +357,13 @@ func (c *Client) contractID(preimage xdr.ContractIdPreimage) (string, error) {
 	return strkey.Encode(strkey.VersionByteContract, h[:])
 }
 
-func (c *Client) buildTx(acc txnbuild.Account, op *txnbuild.InvokeHostFunction, fee int64, incSeq bool) (*txnbuild.Transaction, error) {
+func (c *Client) buildTx(acc txnbuild.Account, op *txnbuild.InvokeHostFunction, fee int64, incSeq bool, timeout time.Duration) (*txnbuild.Transaction, error) {
 	return txnbuild.NewTransaction(txnbuild.TransactionParams{
 		SourceAccount:        acc,
 		IncrementSequenceNum: incSeq,
 		Operations:           []txnbuild.Operation{op},
 		BaseFee:              fee,
-		Preconditions:        txnbuild.Preconditions{TimeBounds: txnbuild.NewTimeout(120)},
+		Preconditions:        txnbuild.Preconditions{TimeBounds: txnbuild.NewTimeout(int64(timeout / time.Second))},
 	})
 }
 
@@ -375,44 +399,28 @@ func simReturn(sim protocol.SimulateTransactionResponse) (xdr.ScVal, error) {
 	return v, nil
 }
 
+// WalletTxTimeout is how long a transaction built for a wallet stays valid:
+// enough for a person to read and approve it.
+const WalletTxTimeout = 5 * time.Minute
+
+// ErrAccountNotFound means the source account does not exist on the network
+// (on testnet: not funded by friendbot yet).
+var ErrAccountNotFound = errors.New("account not found on the network")
+
+// ErrBadSignedTx means a transaction from an external signer was not the
+// prepared one, was not signed, or could not be decoded.
+var ErrBadSignedTx = errors.New("bad signed transaction")
+
+// UnsignedTx is a prepared transaction for an external signer such as a
+// wallet: base64 envelope XDR without signatures, and its hash.
+type UnsignedTx struct {
+	XDR  string `json:"xdr"`
+	Hash string `json:"hash"`
+}
+
 // submit simulates, assembles, signs, sends and waits for a transaction.
 func (c *Client) submit(ctx context.Context, src *keypair.Full, hf xdr.HostFunction) (TxResult, error) {
-	acc, err := c.rpc.LoadAccount(ctx, src.Address())
-	if err != nil {
-		return TxResult{}, fmt.Errorf("load account: %w", err)
-	}
-	op := &txnbuild.InvokeHostFunction{HostFunction: hf, SourceAccount: src.Address()}
-	draft, err := c.buildTx(acc, op, txnbuild.MinBaseFee, false)
-	if err != nil {
-		return TxResult{}, err
-	}
-	sim, err := c.simulate(ctx, draft)
-	if err != nil {
-		return TxResult{}, err
-	}
-	if sim.RestorePreamble != nil {
-		return TxResult{}, errors.New("contract state is archived and needs a restore; not supported")
-	}
-	var data xdr.SorobanTransactionData
-	if err := xdr.SafeUnmarshalBase64(sim.TransactionDataXDR, &data); err != nil {
-		return TxResult{}, fmt.Errorf("decode soroban data: %w", err)
-	}
-	if len(sim.Results) > 0 && sim.Results[0].AuthXDR != nil {
-		for _, a := range *sim.Results[0].AuthXDR {
-			var entry xdr.SorobanAuthorizationEntry
-			if err := xdr.SafeUnmarshalBase64(a, &entry); err != nil {
-				return TxResult{}, fmt.Errorf("decode auth: %w", err)
-			}
-			if entry.Credentials.Type != xdr.SorobanCredentialsTypeSorobanCredentialsSourceAccount {
-				return TxResult{}, errors.New("call needs authorization from an account other than the source")
-			}
-			op.Auth = append(op.Auth, entry)
-		}
-	}
-	// Small safety margin on top of the simulated resource fee.
-	data.ResourceFee += data.ResourceFee / 5
-	op.Ext = xdr.TransactionExt{V: 1, SorobanData: &data}
-	tx, err := c.buildTx(acc, op, txnbuild.MinBaseFee+int64(data.ResourceFee), true)
+	tx, err := c.prepare(ctx, src.Address(), hf, 2*time.Minute)
 	if err != nil {
 		return TxResult{}, err
 	}
@@ -420,6 +428,121 @@ func (c *Client) submit(ctx context.Context, src *keypair.Full, hf xdr.HostFunct
 	if err != nil {
 		return TxResult{}, err
 	}
+	return c.send(ctx, tx)
+}
+
+// BuildInvoke prepares, but does not sign, a contract call with source as
+// the transaction source. All require_auth calls must be for source.
+func (c *Client) BuildInvoke(ctx context.Context, source, contractID, fn string, args ...xdr.ScVal) (UnsignedTx, error) {
+	hf, err := invokeHF(contractID, fn, args)
+	if err != nil {
+		return UnsignedTx{}, err
+	}
+	tx, err := c.prepare(ctx, source, hf, WalletTxTimeout)
+	if err != nil {
+		return UnsignedTx{}, err
+	}
+	return c.unsigned(tx)
+}
+
+// SubmitSigned sends a transaction that an external signer signed. It must
+// be exactly the transaction that was built (same hash), so the server
+// never relays anything else, and it must carry a signature.
+func (c *Client) SubmitSigned(ctx context.Context, signedXDR, wantHash string) (TxResult, error) {
+	gtx, err := txnbuild.TransactionFromXDR(signedXDR)
+	if err != nil {
+		return TxResult{}, fmt.Errorf("%w: decode: %v", ErrBadSignedTx, err)
+	}
+	tx, ok := gtx.Transaction()
+	if !ok {
+		return TxResult{}, fmt.Errorf("%w: must be a plain transaction, not a fee bump", ErrBadSignedTx)
+	}
+	hash, err := tx.HashHex(c.passphrase)
+	if err != nil {
+		return TxResult{}, err
+	}
+	if hash != wantHash {
+		return TxResult{}, fmt.Errorf("%w: transaction %s is not the prepared one %s", ErrBadSignedTx, hash, wantHash)
+	}
+	// Refuse to relay a transaction the network would reject for its
+	// signature: one signature must be by the source account's key.
+	// (Multisig source accounts are not supported.)
+	raw, err := tx.Hash(c.passphrase)
+	if err != nil {
+		return TxResult{}, err
+	}
+	src, err := keypair.ParseAddress(tx.SourceAccount().AccountID)
+	if err != nil {
+		return TxResult{}, fmt.Errorf("%w: source account: %v", ErrBadSignedTx, err)
+	}
+	signed := false
+	for _, s := range tx.Signatures() {
+		if src.Verify(raw[:], s.Signature) == nil {
+			signed = true
+			break
+		}
+	}
+	if !signed {
+		return TxResult{}, fmt.Errorf("%w: not signed by the source account %s", ErrBadSignedTx, src.Address())
+	}
+	return c.send(ctx, tx)
+}
+
+func (c *Client) unsigned(tx *txnbuild.Transaction) (UnsignedTx, error) {
+	b64, err := tx.Base64()
+	if err != nil {
+		return UnsignedTx{}, err
+	}
+	hash, err := tx.HashHex(c.passphrase)
+	return UnsignedTx{XDR: b64, Hash: hash}, err
+}
+
+// prepare loads the source account, simulates hf and returns the assembled,
+// unsigned transaction with resources, auth entries and fees set.
+func (c *Client) prepare(ctx context.Context, source string, hf xdr.HostFunction, timeout time.Duration) (*txnbuild.Transaction, error) {
+	acc, err := c.rpc.LoadAccount(ctx, source)
+	if err != nil {
+		if msg := strings.ToLower(err.Error()); strings.Contains(msg, "not found") || strings.Contains(msg, "failed to find ledger entry") {
+			return nil, fmt.Errorf("%w: %s", ErrAccountNotFound, source)
+		}
+		return nil, fmt.Errorf("load account: %w", err)
+	}
+	op := &txnbuild.InvokeHostFunction{HostFunction: hf, SourceAccount: source}
+	draft, err := c.buildTx(acc, op, txnbuild.MinBaseFee, false, timeout)
+	if err != nil {
+		return nil, err
+	}
+	sim, err := c.simulate(ctx, draft)
+	if err != nil {
+		return nil, err
+	}
+	if sim.RestorePreamble != nil {
+		return nil, errors.New("contract state is archived and needs a restore; not supported")
+	}
+	var data xdr.SorobanTransactionData
+	if err := xdr.SafeUnmarshalBase64(sim.TransactionDataXDR, &data); err != nil {
+		return nil, fmt.Errorf("decode soroban data: %w", err)
+	}
+	if len(sim.Results) > 0 && sim.Results[0].AuthXDR != nil {
+		for _, a := range *sim.Results[0].AuthXDR {
+			var entry xdr.SorobanAuthorizationEntry
+			if err := xdr.SafeUnmarshalBase64(a, &entry); err != nil {
+				return nil, fmt.Errorf("decode auth: %w", err)
+			}
+			if entry.Credentials.Type != xdr.SorobanCredentialsTypeSorobanCredentialsSourceAccount {
+				return nil, errors.New("call needs authorization from an account other than the source")
+			}
+			op.Auth = append(op.Auth, entry)
+		}
+	}
+	// Small safety margin on top of the simulated resource fee.
+	data.ResourceFee += data.ResourceFee / 5
+	op.Ext = xdr.TransactionExt{V: 1, SorobanData: &data}
+	return c.buildTx(acc, op, txnbuild.MinBaseFee+int64(data.ResourceFee), true, timeout)
+}
+
+// send submits a signed transaction and waits for its result.
+func (c *Client) send(ctx context.Context, tx *txnbuild.Transaction) (TxResult, error) {
 	b64, err := tx.Base64()
 	if err != nil {
 		return TxResult{}, err

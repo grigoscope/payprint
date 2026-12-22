@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,7 +31,10 @@ type Chain struct {
 	OpenDelay time.Duration
 	// Recover is returned by RecoverOpen for a job id.
 	Recover map[string]service.OpenResult
-	keys    map[string][32]byte
+	// FailSubmit makes SubmitOpen fail.
+	FailSubmit error
+	keys       map[string][32]byte
+	pending    map[string][32]byte // wallet: prepared channel -> key
 }
 
 // Close is one recorded close call.
@@ -41,7 +45,48 @@ type Close struct {
 
 // New returns a fake bound to testnet's network id.
 func New() *Chain {
-	return &Chain{NetworkID: sha256.Sum256([]byte(chain.TestnetPassphrase)), keys: map[string][32]byte{}}
+	return &Chain{NetworkID: sha256.Sum256([]byte(chain.TestnetPassphrase)), keys: map[string][32]byte{}, pending: map[string][32]byte{}}
+}
+
+// PrepareOpen implements service.WalletOpener. The "transaction" is a
+// string; SignFake turns it into the matching "signed" one.
+func (c *Chain) PrepareOpen(_ context.Context, payer string, key [32]byte, deposit int64) (service.PreparedOpen, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if payer == "GUNFUNDED" {
+		return service.PreparedOpen{}, fmt.Errorf("%w: %s", chain.ErrAccountNotFound, payer)
+	}
+	c.n++
+	h := sha256.Sum256([]byte(fmt.Sprintf("wallet-%s-%d", payer, c.n)))
+	id, err := chainID(h)
+	if err != nil {
+		return service.PreparedOpen{}, err
+	}
+	c.pending[id] = key
+	hash := hex.EncodeToString(h[:])
+	return service.PreparedOpen{Payer: payer, ChannelID: id, TxXDR: "unsigned:" + hash, TxHash: hash, Deposit: deposit}, nil
+}
+
+// SignFake is what a wallet does to a fake prepared transaction.
+func SignFake(txXDR string) string { return "signed:" + strings.TrimPrefix(txXDR, "unsigned:") }
+
+// SubmitOpen implements service.WalletOpener.
+func (c *Chain) SubmitOpen(_ context.Context, _ string, p service.PreparedOpen, signedTx string) (service.OpenResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.FailSubmit != nil {
+		return service.OpenResult{}, c.FailSubmit
+	}
+	if signedTx != "signed:"+p.TxHash {
+		return service.OpenResult{}, fmt.Errorf("%w: not the prepared transaction", chain.ErrBadSignedTx)
+	}
+	key, ok := c.pending[p.ChannelID]
+	if !ok {
+		return service.OpenResult{}, errors.New("unknown prepared channel")
+	}
+	c.keys[p.ChannelID] = key
+	return service.OpenResult{ChannelID: p.ChannelID, Funder: p.Payer, Recipient: "GFAKERECIPIENT",
+		TxHash: "open-" + p.TxHash[:16], Ledger: 100, RefundWaitingPeriod: 120}, nil
 }
 
 // Open implements service.Channels.

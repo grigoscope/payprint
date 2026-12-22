@@ -17,6 +17,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stellar/go-stellar-sdk/keypair"
+	"github.com/stellar/go-stellar-sdk/txnbuild"
+
 	"github.com/grigoscope/payprint/internal/chain"
 )
 
@@ -37,24 +40,96 @@ func NewClient(base string, out io.Writer) *Client {
 
 // Job is the subset of the API job view the demo uses.
 type Job struct {
-	ID            string `json:"id"`
-	State         string `json:"state"`
-	Reason        string `json:"reason"`
-	LayerCount    int    `json:"layer_count"`
-	Deposit       int64  `json:"deposit"`
-	ChannelID     string `json:"channel_id"`
-	Funder        string `json:"funder"`
-	Recipient     string `json:"recipient"`
-	PaidLayers    int    `json:"paid_layers"`
-	PrintedLayers int    `json:"printed_layers"`
-	Paid          int64  `json:"paid"`    // signed
-	Charged       int64  `json:"charged"` // settled for the operator
-	Remaining     int64  `json:"remaining"`
-	NextAmount    int64  `json:"next_amount"`
-	OpenTx        string `json:"open_tx"`
-	CloseTx       string `json:"close_tx"`
-	CloseStart    uint32 `json:"close_start_effective_ledger"`
-	LastError     string `json:"last_error"`
+	ID            string    `json:"id"`
+	State         string    `json:"state"`
+	Reason        string    `json:"reason"`
+	LayerCount    int       `json:"layer_count"`
+	Deposit       int64     `json:"deposit"`
+	ChannelID     string    `json:"channel_id"`
+	Funder        string    `json:"funder"`
+	Recipient     string    `json:"recipient"`
+	PaidLayers    int       `json:"paid_layers"`
+	PrintedLayers int       `json:"printed_layers"`
+	Paid          int64     `json:"paid"`    // signed
+	Charged       int64     `json:"charged"` // settled for the operator
+	Remaining     int64     `json:"remaining"`
+	NextAmount    int64     `json:"next_amount"`
+	OpenTx        string    `json:"open_tx"`
+	CloseTx       string    `json:"close_tx"`
+	CloseStart    uint32    `json:"close_start_effective_ledger"`
+	LastError     string    `json:"last_error"`
+	WalletTx      *WalletTx `json:"wallet_tx"`
+}
+
+// WalletTx is an unsigned transaction for the payer's wallet.
+type WalletTx struct {
+	XDR               string `json:"xdr"`
+	Hash              string `json:"hash"`
+	NetworkPassphrase string `json:"network_passphrase"`
+}
+
+// walletSign does what a wallet extension does: sign the envelope with the
+// payer's key for the given network.
+func walletSign(tx WalletTx, payer *keypair.Full) (string, error) {
+	g, err := txnbuild.TransactionFromXDR(tx.XDR)
+	if err != nil {
+		return "", err
+	}
+	t, ok := g.Transaction()
+	if !ok {
+		return "", fmt.Errorf("not a transaction")
+	}
+	if t, err = t.Sign(tx.NetworkPassphrase, payer); err != nil {
+		return "", err
+	}
+	return t.Base64()
+}
+
+// Fund asks the server to fund a testnet account with friendbot.
+func (c *Client) Fund(ctx context.Context, address string) error {
+	return c.call(ctx, "POST", "/testnet/fund", map[string]string{"address": address}, nil)
+}
+
+// OpenWallet opens the channel the way the browser does with a wallet: the
+// server builds the deploy transaction for the payer's account, the payer
+// signs it (here with a local key standing in for the wallet), and the
+// server submits it. The server never sees the payer's key.
+func (c *Client) OpenWallet(ctx context.Context, id string, payer *keypair.Full) (Job, error) {
+	return c.OpenWalletSignedBy(ctx, id, payer.Address(), payer)
+}
+
+// OpenWalletSignedBy is OpenWallet with the deploy transaction built for
+// payer but signed by signer (to check that a foreign signature is refused).
+func (c *Client) OpenWalletSignedBy(ctx context.Context, id, payer string, signer *keypair.Full) (Job, error) {
+	var j Job
+	if err := c.call(ctx, "POST", "/jobs/"+id+"/channel", map[string]string{"commitment_key": hex.EncodeToString(c.pub), "payer": payer}, &j); err != nil {
+		return j, err
+	}
+	if j.WalletTx == nil {
+		return j, fmt.Errorf("server returned no transaction to sign (state %s)", j.State)
+	}
+	signed, err := walletSign(*j.WalletTx, signer)
+	if err != nil {
+		return j, err
+	}
+	return j, c.call(ctx, "POST", "/jobs/"+id+"/channel/submit", map[string]string{"signed_tx": signed}, &j)
+}
+
+// PayerCall makes the payer call a channel function (close_start, refund)
+// from their own key, through the server's build/submit endpoints.
+func (c *Client) PayerCall(ctx context.Context, id, fn string, payer *keypair.Full) (string, error) {
+	var tx WalletTx
+	if err := c.call(ctx, "POST", "/jobs/"+id+"/payer-tx", map[string]string{"function": fn}, &tx); err != nil {
+		return "", err
+	}
+	signed, err := walletSign(tx, payer)
+	if err != nil {
+		return "", err
+	}
+	var r struct {
+		Tx string `json:"tx"`
+	}
+	return r.Tx, c.call(ctx, "POST", "/jobs/"+id+"/payer-tx/submit", map[string]string{"signed_tx": signed}, &r)
 }
 
 // APIError is a non-2xx response.
@@ -250,6 +325,48 @@ func PayerCloseStart(ctx context.Context, c *Client, ch *chain.Client, recipient
 	}
 	res.CloseStartTx = tx
 	c.logf("  payer close_start tx %s; waiting for the operator to react", tx)
+	return c.finish(ctx, ch, recipient, j.ID, &res)
+}
+
+// WalletPayer: the payer opens the channel from their own key (as a wallet
+// would), pays n layers, then calls close_start from that key. The server
+// never holds the payer's key; its watcher must still close in time.
+func WalletPayer(ctx context.Context, c *Client, ch *chain.Client, recipient string, n int) (Result, error) {
+	res := Result{Name: fmt.Sprintf("wallet payer opens, pays %d layers, calls close_start", n)}
+	payer := keypair.MustRandom()
+	c.logf("  payer account %s (key stays with the client, like a wallet)", payer.Address())
+	if err := c.Fund(ctx, payer.Address()); err != nil {
+		return res, fmt.Errorf("fund payer: %w", err)
+	}
+	j, err := c.Create(ctx, "cube")
+	if err != nil {
+		return res, err
+	}
+	res.JobID = j.ID
+	c.logf("  job %s: deploy tx built by the server, signed by the payer, submitted", j.ID)
+	if j, err = c.OpenWallet(ctx, j.ID, payer); err != nil {
+		return res, fmt.Errorf("open from wallet: %w", err)
+	}
+	if j.Funder != payer.Address() {
+		return res, fmt.Errorf("channel funder %s, want the payer %s", j.Funder, payer.Address())
+	}
+	res.Channel, res.OpenTx = j.ChannelID, j.OpenTx
+	c.logf("  channel %s, open tx %s", j.ChannelID, j.OpenTx)
+	for i := 1; i <= n; i++ {
+		if j, err = c.PayNext(ctx, j); err != nil {
+			return res, fmt.Errorf("pay layer %d: %w", i, err)
+		}
+		c.logf("  signed layer %2d: cumulative %d stroops", i, j.Paid)
+	}
+	if _, err := c.WaitFor(ctx, j.ID, "paid layers printed", func(j Job) bool { return j.PrintedLayers >= n }); err != nil {
+		return res, err
+	}
+	tx, err := c.PayerCall(ctx, j.ID, "close_start", payer)
+	if err != nil {
+		return res, fmt.Errorf("payer close_start: %w", err)
+	}
+	res.CloseStartTx = tx
+	c.logf("  payer close_start tx %s (signed by the payer); waiting for the operator", tx)
 	return c.finish(ctx, ch, recipient, j.ID, &res)
 }
 

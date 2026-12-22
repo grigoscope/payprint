@@ -17,9 +17,9 @@
 
   <div id="banner" class="banner" hidden></div>
   <div class="notice">
-    <strong>Testnet demo.</strong> The server creates and funds a throwaway payer account with friendbot for you and deposits from it.
-    That is only acceptable on testnet; with real money the payer deploys the channel from their own wallet.
-    Your commitment signing key is generated in this browser and never leaves it.
+    <strong>Testnet only.</strong> Pay from your own wallet (Varial, formerly Freighter, set to Testnet): you sign the deposit, the server never sees your key.
+    Without a wallet, the demo payer is used: the server funds a throwaway testnet account with friendbot and deposits from it.
+    Either way, your per-layer commitment signing key is generated in this browser and never leaves it.
   </div>
 
   <main>
@@ -43,6 +43,18 @@
           </select>
         </div>
         <div id="quote" class="quote">Loading prices...</div>
+        <fieldset class="payer" id="payerBox">
+          <legend>Who pays the deposit</legend>
+          <label class="toggle"><input type="radio" name="payer" value="demo" checked> Demo payer (server-funded testnet account, no wallet needed)</label>
+          <label class="toggle"><input type="radio" name="payer" value="wallet" id="payerWallet"> My wallet (Varial / Freighter on Testnet)</label>
+          <div id="walletBox" hidden>
+            <div class="buttons">
+              <button id="connectBtn">Connect wallet</button>
+              <button id="fundBtn" hidden>Fund with testnet friendbot</button>
+            </div>
+            <div class="hint" id="walletStatus">Not connected.</div>
+          </div>
+        </fieldset>
         <div class="buttons">
           <button id="startBtn" class="primary" disabled>Start</button>
           <button id="stopBtn" class="danger" disabled>Stop (defect)</button>
@@ -66,8 +78,8 @@
         <ul class="links" id="links"></ul>
         <div id="closeStartWarn" class="warn" hidden></div>
         <div id="demoBox" class="demo" hidden>
-          <button id="closeStartBtn" disabled>Demo: payer calls close_start</button>
-          <div class="hint">Makes the payer try to start a unilateral close on-chain. The server sees the event and closes with your latest signature before the waiting period ends.</div>
+          <button id="closeStartBtn" disabled>Payer calls close_start</button>
+          <div class="hint" id="closeStartHint">Makes the payer try to start a unilateral close on-chain. The server sees the event and closes with your latest signature before the waiting period ends.</div>
         </div>
       </div>
 
@@ -83,6 +95,7 @@
     <span id="selftest">commitment encoder: checking...</span> ·
     operator <code id="operator">-</code>
   </footer>
+  <script src="vendor/varial/index.min.js"></script>
   <script type="module" src="app.js"></script>
 </body>
 </html>
