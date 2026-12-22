@@ -51,7 +51,7 @@ testnet. Then open **http://localhost:8080**, pick a model and press **Deposit a
 
 **Who pays the deposit.** Two options in the UI:
 
-* **Demo payer** (default, nothing to install): the server funds a throwaway testnet
+* **Demo account** (default, nothing to install): the server funds a throwaway testnet
   account with friendbot and deploys the channel from it.
 * **My wallet**: install the [Varial](https://github.com/stellar/freighter) browser wallet
   (formerly Freighter), switch it to **Testnet**, press **Connect wallet**, then
@@ -60,6 +60,11 @@ testnet. Then open **http://localhost:8080**, pick a model and press **Deposit a
   you sign it; the server checks it is exactly the transaction it built and submits
   it. Your account key never leaves the wallet. `close_start` is also signed in the
   wallet.
+
+The main screen shows only the print, what you pay and what comes back. Channel and
+transaction links, the signed amounts, the operator address and the **Payer calls
+close_start** test button are under **On-chain details** in the Payment card; tick
+**all events** above the log to see every per-layer event.
 
 **Environment variables:** none are required, and no secrets are needed. Optional
 settings (layer time, pause/stop timeouts, port, the operator's testnet seed) are listed
