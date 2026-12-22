@@ -229,9 +229,13 @@ The testnet integration test is a separate manual workflow
 ([`testnet.yml`](.github/workflows/testnet.yml)), because it depends on public
 testnet services.
 
-The UI was exercised against testnet in a browser without WebGL (2D fallback: order,
-auto-signing, pause on withheld payment, reload and resume, stop, demo close_start,
-server-down errors). The 3D renderer (`scene.js`) was checked only on a standalone page fed with real job data (the screenshot at the top); the full page with WebGL was not driven end to end.
+The UI was driven against testnet from `docker compose up`, both in headless Chrome
+with WebGL (SwiftShader) and in a browser without WebGL (2D fallback). Covered: order,
+auto-signing, pause on withheld payment and resume, page reload mid-job, stop, demo
+close_start, a server container restart mid-job, and server-down errors. Every run
+closed on-chain with the expected amounts and no console errors.
+
+![Full page after Stop (defect) at layer 4 of 20: printed layers gold, the stop layer red, unpaid layers a wireframe; 0.9 XLM to the operator, 2.7 XLM refunded](docs/img/ui-3d-stopped.png)
 
 ## Limitations and what is mocked
 
