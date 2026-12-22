@@ -235,7 +235,7 @@ auto-signing, pause on withheld payment and resume, page reload mid-job, stop, d
 close_start, a server container restart mid-job, and server-down errors. Every run
 closed on-chain with the expected amounts and no console errors.
 
-![Full page after Stop (defect) at layer 4 of 20: printed layers gold, the stop layer red, unpaid layers a wireframe; 0.9 XLM to the operator, 2.7 XLM refunded](docs/img/ui-3d-stopped.png)
+![Full page after Stop (defect) during layer 5 of 20: 4 layers printed (gold, the last one marked red), 5 signed because the layer in progress was already paid; 0.9 XLM to the operator, 2.7 XLM refunded, unpaid layers a wireframe](docs/img/ui-3d-stopped.png)
 
 ## Limitations and what is mocked
 
