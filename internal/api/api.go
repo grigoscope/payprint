@@ -105,7 +105,8 @@ type JobView struct {
 
 	PaidLayers    int    `json:"paid_layers"`
 	PrintedLayers int    `json:"printed_layers"`
-	Paid          int64  `json:"paid"`
+	Paid          int64  `json:"paid"`    // signed so far (cumulative commitment)
+	Charged       int64  `json:"charged"` // what the operator gets: Paid, or the settled close amount once closing
 	Remaining     int64  `json:"remaining"`
 	NextAmount    int64  `json:"next_amount"`
 	LastSig       string `json:"last_sig,omitempty"`
@@ -132,7 +133,7 @@ func (s *Server) view(j *job.Job) JobView {
 		ID: j.ID, Model: j.Model, State: j.State, Reason: string(j.Reason),
 		LayerCount: j.LayerCount(), Layers: j.Layers, Deposit: j.Total(),
 		ChannelID: j.ChannelID, Funder: j.Funder, Recipient: j.Recipient, RefundWaitingPeriod: j.RefundWaitingPeriod,
-		PaidLayers: j.PaidLayers, PrintedLayers: j.PrintedLayers, Paid: j.LastAmount, Remaining: j.Refund(), NextAmount: j.NextAmount(),
+		PaidLayers: j.PaidLayers, PrintedLayers: j.PrintedLayers, Paid: j.LastAmount, Charged: j.Charged(), Remaining: j.Refund(), NextAmount: j.NextAmount(),
 		OpenTx: j.OpenTx, CloseTx: j.CloseTx, CloseAttempts: j.CloseAttempts, CloseStartLedger: j.CloseStartSeen, LastError: j.LastError,
 		CreatedAt: j.CreatedAt, UpdatedAt: j.UpdatedAt,
 	}

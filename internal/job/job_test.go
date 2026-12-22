@@ -1,6 +1,7 @@
 package job
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 	"time"
@@ -84,5 +85,38 @@ func TestCanPrintLayerNeedsSignature(t *testing.T) {
 	j.LastAmount = j.Total() // amount without a signature must not print
 	if j.CanPrintLayer(1) {
 		t.Fatal("printed without signature")
+	}
+}
+
+func TestSettlement(t *testing.T) {
+	j, _ := New("x", "cube", time.Now())
+	j.State = StateReady
+	sigs := [][]byte{bytes.Repeat([]byte{1}, 64), bytes.Repeat([]byte{2}, 64), bytes.Repeat([]byte{3}, 64)}
+	for i, sig := range sigs {
+		j.ApplyPayment(j.Cumulative(i+1), sig, time.Now())
+	}
+	cases := []struct {
+		printed int
+		reason  StopReason
+		amount  int64
+		sig     []byte
+	}{
+		{2, ReasonClientStop, j.Cumulative(2), sigs[1]}, // layer 3 aborted: not charged
+		{3, ReasonClientStop, j.Cumulative(3), sigs[2]}, // all signed layers printed
+		{0, ReasonClientStop, j.Cumulative(3), sigs[2]}, // nothing printed: latest, deposit back at once
+		{1, ReasonPayerClose, j.Cumulative(3), sigs[2]}, // payer acting against the operator: latest
+		{1, ReasonPaymentTimeout, j.Cumulative(1), sigs[0]},
+	}
+	for _, c := range cases {
+		j.PrintedLayers = c.printed
+		amount, sig := j.Settlement(c.reason)
+		if amount != c.amount || !bytes.Equal(sig, c.sig) {
+			t.Errorf("printed %d %s: got %d, want %d", c.printed, c.reason, amount, c.amount)
+		}
+	}
+	// A job stored before Sigs existed falls back to the latest signature.
+	j.Sigs, j.PrintedLayers = nil, 1
+	if amount, _ := j.Settlement(ReasonClientStop); amount != j.LastAmount {
+		t.Errorf("legacy job: got %d, want %d", amount, j.LastAmount)
 	}
 }

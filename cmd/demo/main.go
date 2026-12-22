@@ -24,7 +24,7 @@ import (
 
 func main() {
 	server := flag.String("server", "", "PayPrint base URL (default: start one in-process)")
-	layers := flag.Int("layers", 4, "layers to pay before stopping")
+	layers := flag.Int("layers", 4, "layers printed before the client stops during the next one")
 	verbose := flag.Bool("v", false, "show server logs (in-process mode)")
 	flag.Parse()
 	if err := run(*server, *layers, *verbose); err != nil {
@@ -79,7 +79,7 @@ func run(server string, layers int, verbose bool) error {
 	fmt.Fprintf(out, "server %s, operator %s\n", server, recipient)
 
 	var results []demo.Result
-	fmt.Fprintf(out, "\n[1] %d layers paid, then the client presses Stop (defect)\n", layers)
+	fmt.Fprintf(out, "\n[1] %d layers printed, layer %d signed, then the client presses Stop (defect) while it prints\n", layers, layers+1)
 	r1, err := demo.StopAfterLayers(ctx, c, ch, recipient, layers)
 	if err != nil {
 		return err
@@ -95,7 +95,7 @@ func run(server string, layers int, verbose bool) error {
 
 	fmt.Fprintln(out, "\n== Summary (testnet) ==")
 	for _, r := range results {
-		fmt.Fprintf(out, "%s: reason=%s paid=%d refund=%d\n", r.Name, r.Reason, r.Paid, r.Refund)
+		fmt.Fprintf(out, "%s: reason=%s signed=%d paid=%d refund=%d\n", r.Name, r.Reason, r.Signed, r.Paid, r.Refund)
 		fmt.Fprintf(out, "  channel     %s/contract/%s\n", demo.Explorer, r.Channel)
 		fmt.Fprintf(out, "  open tx     %s/tx/%s\n", demo.Explorer, r.OpenTx)
 		if r.CloseStartTx != "" {

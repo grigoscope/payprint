@@ -54,10 +54,16 @@ type Job struct {
 	PaidLayers int    `json:"paid_layers"`
 	LastAmount int64  `json:"last_amount"`
 	LastSig    []byte `json:"last_sig,omitempty"`
+	// Sigs[i] is the accepted signature for the commitment that pays layers
+	// 1..i+1. Kept so a stop can settle on the layers actually printed.
+	Sigs [][]byte `json:"sigs,omitempty"`
 
 	PrintedLayers int `json:"printed_layers"`
 
-	// Close.
+	// Close. CloseAmount/CloseSig are the commitment chosen when the close
+	// starts (see Settlement); the operator is paid exactly CloseAmount.
+	CloseAmount    int64  `json:"close_amount,omitempty"`
+	CloseSig       []byte `json:"close_sig,omitempty"`
 	CloseTx        string `json:"close_tx,omitempty"`
 	CloseAttempts  int    `json:"close_attempts,omitempty"`
 	CloseStartSeen uint32 `json:"close_start_effective_ledger,omitempty"` // payer called close_start; effective at this ledger
@@ -100,8 +106,32 @@ func (j *Job) NextAmount() int64 {
 	return j.Cumulative(j.PaidLayers + 1)
 }
 
+// Charged is what the operator gets: the settled amount once a close has
+// started, otherwise everything signed so far.
+func (j *Job) Charged() int64 {
+	if j.CloseAmount > 0 {
+		return j.CloseAmount
+	}
+	return j.LastAmount
+}
+
 // Refund is what goes back to the payer at close.
-func (j *Job) Refund() int64 { return j.Total() - j.LastAmount }
+func (j *Job) Refund() int64 { return j.Total() - j.Charged() }
+
+// Settlement picks the commitment to close with. Normally the customer pays
+// only for printed layers: a layer that was signed but aborted by a stop is
+// not charged, and the operator closes with the earlier signature. Two
+// exceptions use the latest signature: the payer's unilateral close_start
+// (the payer is acting against the operator), and a stop before the first
+// layer finished (there is no earlier signature, and closing returns the
+// rest of the deposit at once instead of leaving it for a refund).
+func (j *Job) Settlement(reason StopReason) (int64, []byte) {
+	n := j.PrintedLayers
+	if reason == ReasonPayerClose || n >= j.PaidLayers || n == 0 || len(j.Sigs) < n {
+		return j.LastAmount, j.LastSig
+	}
+	return j.Cumulative(n), j.Sigs[n-1]
+}
 
 // Terminal reports whether the job is finished.
 func (j *Job) Terminal() bool { return j.State == StateClosed }
@@ -162,6 +192,7 @@ func (j *Job) CheckPayment(amount int64, sig []byte, verify Verifier) (replay bo
 func (j *Job) ApplyPayment(amount int64, sig []byte, now time.Time) {
 	j.LastAmount = amount
 	j.LastSig = append([]byte(nil), sig...)
+	j.Sigs = append(j.Sigs, j.LastSig)
 	j.PaidLayers++
 	if j.State == StateReady || j.State == StatePaused {
 		j.State = StatePrinting

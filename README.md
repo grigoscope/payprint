@@ -24,8 +24,9 @@ jobs to independent printer owners) has a trust problem in both directions:
 PayPrint makes the payment follow the work at the finest useful granularity, one
 layer:
 
-* The customer's risk is **at most one layer**: nothing prints without a valid
-  signature for that layer, and they can stop at any time.
+* The customer pays **only for printed layers**: nothing prints without a valid
+  signature for that layer, and if they stop while a signed layer is printing, that
+  layer is not charged (the operator closes with the previous signature).
 * The operator's risk is **zero for printed layers**: every printed layer is covered
   by a signed cumulative commitment backed by the on-chain deposit, which the
   operator can close on at any time, even if the customer disappears.
@@ -65,8 +66,10 @@ docker compose run --rm --entrypoint demo payprint
 (same as `make demo-docker`), or with Go 1.27+ installed: `make demo`. The demo takes about a minute. It runs
 two scenarios:
 
-1. The customer pays 4 layers, then presses **Stop (defect)**. The channel is
-   closed: the operator receives 4 layers' worth, the customer gets the rest back.
+1. Four layers are printed, the customer signs layer 5, and presses **Stop (defect)**
+   while it prints. The channel is closed with the layer-4 signature: the operator
+   receives 4 layers' worth, and the aborted layer 5 and the rest go back to the
+   customer.
 2. The customer pays 2 layers, then the **payer calls `close_start`** on-chain (an
    attempt to reclaim the deposit unilaterally). The operator's watcher sees the
    event and closes the channel with the latest signature before the waiting
@@ -153,6 +156,14 @@ Run of `make demo` against `docker compose up` on 2026-12-21 (UTC), full log in
 | Stop after 4 of 20 layers | [`CBLCZ3JY…HO5N`](https://stellar.expert/explorer/testnet/contract/CBLCZ3JYRDP7UT4NJKMXLXLWENDT4FGIWGYMBUWDDIRCNM2Q276DHO5N) | open [`9c48fb75…db0a`](https://stellar.expert/explorer/testnet/tx/9c48fb758a27c5b0968dabd0f7b07b762a59e81e5c8d956d8f81bdd3a17edb0a), close [`e931330c…ecf`](https://stellar.expert/explorer/testnet/tx/e931330cb977a4964bcb515f91093b3aee4c704d2bed5263595ba74f61aa0ecf) | operator 0.72 XLM, payer refund 2.88 XLM |
 | Payer `close_start` after 2 layers | [`CCIJSP2K…OYDV`](https://stellar.expert/explorer/testnet/contract/CCIJSP2KBA5RQBSGIAJEZ7OLQKLSDCCVQQZ3BJYHM3DWDX37DPZFOYDV) | open [`2951316c…7df6`](https://stellar.expert/explorer/testnet/tx/2951316c6b8f022b7a916019c85864d04e631c5859c3773f6eb1a532f8177df6), close_start [`c6158854…39e1`](https://stellar.expert/explorer/testnet/tx/c6158854e04fdf791cbfaf43079133d91a95405b9d247e980823255b8b4339e1), close [`94286ca1…74fb9`](https://stellar.expert/explorer/testnet/tx/94286ca17dc8637f917b45ac60f940b80121e7422006b3d22002715acc274fb9) | watcher closed before the waiting period: operator 0.36 XLM, payer refund 3.24 XLM |
 
+Fair stop, `make demo` on 2026-12-22 (UTC), log in [`docs/demo-fair-stop.log`](docs/demo-fair-stop.log):
+layer 5 was signed (0.9 XLM signed in total) and aborted by Stop, and the contract
+paid out only the 4 printed layers.
+
+| Scenario | Channel | Transactions | Result |
+|---|---|---|---|
+| Stop during layer 5 of 20 | [`CALGY2KO…WF5D`](https://stellar.expert/explorer/testnet/contract/CALGY2KOMDBFLGF63A5VDOSEOMEBOTKXE3HHFOWMDD7NPN4FIPOJWF5D) | open [`278ef8ff…cd45`](https://stellar.expert/explorer/testnet/tx/278ef8ff0b97cdbcf3629677b55c934ead5c9fc06a3264b17d100e7b66dccd45), close [`7fd3e61f…8d39e`](https://stellar.expert/explorer/testnet/tx/7fd3e61f01b6c10cd7d5e00c15ec288d84344c3d3d52b3186415c34656b8d39e) | on-chain `withdrawn` 0.72 XLM (signed 0.9), payer refund 2.88 XLM |
+
 Stellar testnet is reset from time to time. After a reset these links stop
 resolving, but `make demo` produces fresh ones, and the server re-uploads the wasm
 automatically if it is missing.
@@ -161,6 +172,11 @@ automatically if it is missing.
 
 * **No valid signature for a layer, no printing.** The printer is driven only
   for layers covered by the latest accepted commitment.
+* **Pay for what was printed.** A stop during a signed layer aborts it and settles on
+  the earlier signature, so the aborted layer is not charged. Two cases use the
+  latest signature instead: the payer's own `close_start` (an attempt to take the
+  deposit back unilaterally), and a stop before the first layer finished, so the rest
+  of the deposit is returned in the same transaction.
 * **No payment for `PAYPRINT_PAUSE_AFTER` (15 s): pause. For
   `PAYPRINT_STOP_AFTER` (60 s): stop and close** with the last signature.
 * A payment is rejected (HTTP 409/422, state unchanged) if the amount is **lower
@@ -253,7 +269,7 @@ auto-signing, pause on withheld payment and resume, page reload mid-job, stop, d
 close_start, a server container restart mid-job, and server-down errors. Every run
 closed on-chain with the expected amounts and no console errors.
 
-![Full page after Stop (defect) during layer 5 of 20: 4 layers printed (gold, the last one marked red), 5 signed because the layer in progress was already paid; 0.9 XLM to the operator, 2.7 XLM refunded, unpaid layers a wireframe](docs/img/ui-3d-stopped.png)
+![Full page after Stop (defect) during layer 5 of 20: 4 layers printed (gold, the last one marked red), 5 signed; the aborted layer is not charged, so the operator gets 0.72 XLM and 2.88 XLM is refunded; unpaid layers are a wireframe](docs/img/ui-3d-stopped.png)
 
 ## Limitations and what is mocked
 
@@ -276,9 +292,9 @@ Stated plainly, so nothing here is mistaken for production-ready:
 * **If nothing was paid**, the operator has no signature to close with. The payer
   reclaims the deposit with `close_start` and, after the waiting period, `refund`,
   as the contract intends; the demo does not automate that.
-* **Granularity is one layer.** Stopping during a layer that was already signed
-  aborts it but keeps it paid. Payment is signed when the previous layer finishes,
-  so at most one layer is in flight.
+* **Granularity is one layer.** A stop during the first layer still charges that
+  layer (there is no earlier signature to settle on). A partly printed layer is
+  never charged pro rata.
 * **Deposit = full price**, which keeps the demo simple. The contract supports
   `top_up`, so a rolling smaller deposit would work too.
 * The close_start watcher polls (`PAYPRINT_WATCH_EVERY`, 5 s). If the server is down
