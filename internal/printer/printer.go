@@ -1,6 +1,5 @@
-// Package printer abstracts the 3D printer. Today the only implementation is
-// a simulator; a real one (e.g. OctoPrint/Moonraker G-code streaming per
-// layer) would satisfy the same interface.
+// Package printer abstracts the 3D printer: a simulator, and Moonraker for
+// a real Klipper printer that prints the uploaded G-code layer by layer.
 package printer
 
 import (
@@ -15,6 +14,18 @@ import (
 type Printer interface {
 	Name() string
 	PrintLayer(ctx context.Context, jobID string, layer job.Layer) error
+}
+
+// Finisher is implemented by printers that must act once a job will print
+// no more layers: completed is false after a stop, a payment timeout or the
+// payer's close_start.
+type Finisher interface {
+	Finish(ctx context.Context, jobID string, completed bool) error
+}
+
+// GCodeOnly is implemented by printers that print uploaded G-code only.
+type GCodeOnly interface {
+	NeedsGCode() bool
 }
 
 // Simulator pretends to print: each layer takes a fixed time.

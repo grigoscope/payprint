@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/stellar/go-stellar-sdk/strkey"
 
 	"github.com/grigoscope/payprint/internal/chain"
+	"github.com/grigoscope/payprint/internal/gcode"
 	"github.com/grigoscope/payprint/internal/job"
 	"github.com/grigoscope/payprint/internal/service"
 	"github.com/grigoscope/payprint/internal/store"
@@ -28,8 +30,12 @@ type Info struct {
 	Network   string `json:"network"`
 	Recipient string `json:"recipient,omitempty"`
 	Printer   string `json:"printer"`
-	WasmHash  string `json:"wasm_hash,omitempty"`
-	Explorer  string `json:"explorer"`
+	// GCodeOnly: the printer is real and prints uploaded G-code only.
+	GCodeOnly bool `json:"gcode_only"`
+	// MaxGCodeBytes is the upload limit for POST /jobs/gcode.
+	MaxGCodeBytes int    `json:"max_gcode_bytes"`
+	WasmHash      string `json:"wasm_hash,omitempty"`
+	Explorer      string `json:"explorer"`
 	// Timing, so the UI can animate and show countdowns.
 	LayerTimeMS  int64 `json:"layer_time_ms,omitempty"`
 	PauseAfterMS int64 `json:"pause_after_ms,omitempty"`
@@ -53,10 +59,13 @@ type Server struct {
 
 // New builds the handler. static may be nil.
 func New(svc *service.Service, info Info, static fs.FS, log *slog.Logger) *Server {
+	info.MaxGCodeBytes = gcode.MaxBytes
 	s := &Server{svc: svc, info: info, log: log, openTimeout: 3 * time.Minute, mux: http.NewServeMux()}
 	s.mux.HandleFunc("GET /health", s.health)
 	s.mux.HandleFunc("GET /models", s.models)
 	s.mux.HandleFunc("POST /jobs", s.createJob)
+	s.mux.HandleFunc("POST /jobs/gcode", s.uploadGCode)
+	s.mux.HandleFunc("GET /jobs/{id}/preview", s.preview)
 	s.mux.HandleFunc("GET /jobs/{id}", s.getJob)
 	s.mux.HandleFunc("POST /jobs/{id}/channel", s.openChannel)
 	s.mux.HandleFunc("POST /jobs/{id}/channel/submit", s.submitChannel)
@@ -99,6 +108,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.Serve
 type JobView struct {
 	ID         string      `json:"id"`
 	Model      string      `json:"model"`
+	File       string      `json:"file,omitempty"` // uploaded G-code file name
 	State      job.State   `json:"state"`
 	Reason     string      `json:"reason,omitempty"`
 	LayerCount int         `json:"layer_count"`
@@ -147,7 +157,7 @@ type Links struct {
 
 func (s *Server) view(j *job.Job) JobView {
 	v := JobView{
-		ID: j.ID, Model: j.Model, State: j.State, Reason: string(j.Reason),
+		ID: j.ID, Model: j.Model, File: j.File, State: j.State, Reason: string(j.Reason),
 		LayerCount: j.LayerCount(), Layers: j.Layers, Deposit: j.Total(),
 		ChannelID: j.ChannelID, Funder: j.Funder, Recipient: j.Recipient, RefundWaitingPeriod: j.RefundWaitingPeriod,
 		PaidLayers: j.PaidLayers, PrintedLayers: j.PrintedLayers, Paid: j.LastAmount, Charged: j.Charged(), Remaining: j.Refund(), NextAmount: j.NextAmount(),
@@ -225,15 +235,80 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "unknown_model", err.Error())
 			return
 		}
+		if errors.Is(err, service.ErrNeedsGCode) {
+			writeErr(w, http.StatusBadRequest, "gcode_only", err.Error())
+			return
+		}
 		s.fail(w, err)
 		return
 	}
+	s.created(w, j, created)
+}
+
+func (s *Server) created(w http.ResponseWriter, j *job.Job, created bool) {
 	status := http.StatusCreated
 	if !created {
 		status = http.StatusOK
 	}
 	w.Header().Set("Location", "/jobs/"+j.ID)
 	writeJSON(w, status, s.view(j))
+}
+
+// uploadGCode creates a job from a sliced G-code file sent as the raw
+// request body; ?name= is the file name shown to the user.
+func (s *Server) uploadGCode(w http.ResponseWriter, r *http.Request) {
+	key := r.Header.Get("Idempotency-Key")
+	if len(key) > 128 {
+		writeErr(w, http.StatusBadRequest, "bad_request", "Idempotency-Key is too long")
+		return
+	}
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		name = "upload.gcode"
+	}
+	if len(name) > 120 {
+		name = name[:120]
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, gcode.MaxBytes))
+	if err != nil {
+		writeErr(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("G-code file must be at most %d MB", gcode.MaxBytes>>20))
+		return
+	}
+	j, created, err := s.svc.CreateGCodeJob(r.Context(), name, data, key)
+	if err != nil {
+		if isGCodeErr(err) {
+			writeErr(w, http.StatusBadRequest, "bad_gcode", err.Error())
+			return
+		}
+		s.fail(w, err)
+		return
+	}
+	s.created(w, j, created)
+}
+
+func isGCodeErr(err error) bool {
+	for _, e := range []error{gcode.ErrTooLarge, gcode.ErrNoLayers, gcode.ErrInches, gcode.ErrBinary, gcode.ErrTooManyLayers} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
+}
+
+// preview returns the toolpath outline of an uploaded G-code job.
+func (s *Server) preview(w http.ResponseWriter, r *http.Request) {
+	p, err := s.svc.Preview(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "not_found", "job has no G-code preview")
+			return
+		}
+		s.fail(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "private, max-age=86400, immutable")
+	_, _ = w.Write(p)
 }
 
 func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {

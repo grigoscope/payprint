@@ -36,6 +36,7 @@ make integration   # testnet: full cycle, restart recovery, interrupted deploy (
 - `cmd/payprint`: server; `cmd/demo`: browser-less demo; `cmd/riskcheck`: contract feasibility check
 - `internal/job`: payment rules (pure); `internal/service`: print loop, timers, close, recovery
 - `internal/chain`, `internal/testnet`: Soroban client, channel backend, close_start watcher
+- `internal/gcode`: G-code layers and prices; `internal/printer`: simulator and Moonraker (Klipper)
 - `internal/api` + `openapi.yaml`: REST and SSE; `web/static`: UI (vanilla JS, three.js)
 - `contracts/channel.wasm`: unmodified upstream one-way-channel build, see `contracts/SOURCE.md`
 

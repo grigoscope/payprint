@@ -20,6 +20,8 @@ import (
 	"github.com/grigoscope/payprint/internal/api"
 	"github.com/grigoscope/payprint/internal/chain"
 	"github.com/grigoscope/payprint/internal/fakechain"
+	"github.com/grigoscope/payprint/internal/gcode"
+	"github.com/grigoscope/payprint/internal/gcode/gcodetest"
 	"github.com/grigoscope/payprint/internal/printer"
 	"github.com/grigoscope/payprint/internal/service"
 	"github.com/grigoscope/payprint/internal/store"
@@ -289,5 +291,50 @@ func TestHTTPWalletOpen(t *testing.T) {
 	code, body = h.do("POST", "/jobs/"+id+"/channel/submit", map[string]string{"signed_tx": fakechain.SignFake(wtx["xdr"].(string))})
 	if code != 200 || body["state"] != "ready" || body["funder"] != payer || body["wallet_tx"] != nil {
 		t.Fatalf("submit: %d %v", code, body)
+	}
+}
+
+func TestHTTPGCodeUpload(t *testing.T) {
+	h := newHarness(t)
+	src := gcodetest.Write(gcodetest.Default())
+	code, j := h.do("POST", "/jobs/gcode?name=hex-cup.gcode", src, "Content-Type", "text/x-gcode", "Idempotency-Key", "up-1")
+	if code != http.StatusCreated || j["model"] != "gcode" || j["file"] != "hex-cup.gcode" || num(j["layer_count"]) != 30 {
+		t.Fatalf("%d %v", code, j)
+	}
+	layers := j["layers"].([]any)
+	first := layers[0].(map[string]any)
+	if first["gcode"] == nil || num(first["filament_um"]) == 0 || first["shape"].(map[string]any)["kind"] != "path" {
+		t.Fatalf("layer 1: %v", first)
+	}
+	if code, again := h.do("POST", "/jobs/gcode?name=hex-cup.gcode", src, "Idempotency-Key", "up-1"); code != http.StatusOK || again["id"] != j["id"] {
+		t.Fatalf("repeat upload: %d %v", code, again)
+	}
+
+	resp, err := http.Get(h.srv.URL + "/jobs/" + j["id"].(string) + "/preview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		Unit   float64     `json:"unit_mm"`
+		Layers [][][]int32 `json:"layers"`
+	}
+	err = json.NewDecoder(resp.Body).Decode(&p)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || p.Unit != 0.1 || len(p.Layers) != 30 {
+		t.Fatalf("preview %d %v: %d layers", resp.StatusCode, err, len(p.Layers))
+	}
+
+	if code, body := h.do("POST", "/jobs/gcode", "G28\nG1 X10 Y10\n"); code != http.StatusBadRequest || body["code"] != "bad_gcode" {
+		t.Fatalf("no extrusion: %d %v", code, body)
+	}
+	if code, body := h.do("POST", "/jobs/gcode", strings.Repeat(";", gcode.MaxBytes+1)); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("too large: %d %v", code, body)
+	}
+	_, cube := h.do("POST", "/jobs", map[string]string{"model": "cube"})
+	if code, _ := h.do("GET", "/jobs/"+cube["id"].(string)+"/preview", nil); code != http.StatusNotFound {
+		t.Fatalf("preview of a built-in model: %d", code)
+	}
+	if _, health := h.do("GET", "/health", nil); num(health["info"].(map[string]any)["max_gcode_bytes"]) != gcode.MaxBytes {
+		t.Fatalf("health: %v", health)
 	}
 }

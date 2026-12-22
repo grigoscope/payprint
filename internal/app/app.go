@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/grigoscope/payprint/contracts"
@@ -29,6 +30,9 @@ type Config struct {
 	LayerTime, PauseAfter, StopAfter, WatchEvery    time.Duration
 	RefundWait                                      uint32
 	DemoEndpoints                                   bool
+	// Printer is "simulator" (default) or "moonraker" (a Klipper printer
+	// that prints uploaded G-code).
+	Printer, MoonrakerURL, MoonrakerAPIKey, MoonrakerStopGCode string
 }
 
 // Defaults returns the default configuration.
@@ -36,7 +40,7 @@ func Defaults() Config {
 	return Config{
 		Addr: ":8080", DB: "data/payprint.db", RPCURL: chain.TestnetRPCURL, FriendbotURL: chain.TestnetFriendbotURL,
 		LayerTime: 4 * time.Second, PauseAfter: 15 * time.Second, StopAfter: 60 * time.Second, WatchEvery: 5 * time.Second,
-		RefundWait: 120, DemoEndpoints: true,
+		RefundWait: 120, DemoEndpoints: true, Printer: "simulator",
 	}
 }
 
@@ -46,6 +50,8 @@ func FromEnv() (Config, error) {
 	str := map[string]*string{
 		"PAYPRINT_ADDR": &c.Addr, "PAYPRINT_DB": &c.DB, "PAYPRINT_RPC_URL": &c.RPCURL,
 		"PAYPRINT_FRIENDBOT_URL": &c.FriendbotURL, "PAYPRINT_RECIPIENT_SECRET": &c.RecipientSecret,
+		"PAYPRINT_PRINTER": &c.Printer, "PAYPRINT_MOONRAKER_URL": &c.MoonrakerURL,
+		"PAYPRINT_MOONRAKER_API_KEY": &c.MoonrakerAPIKey, "PAYPRINT_MOONRAKER_STOP_GCODE": &c.MoonrakerStopGCode,
 	}
 	for k, dst := range str {
 		if v := os.Getenv(k); v != "" {
@@ -85,6 +91,15 @@ func (c Config) Validate() error {
 	}
 	if c.LayerTime <= 0 || c.WatchEvery <= 0 {
 		return errors.New("LAYER_TIME and WATCH_EVERY must be positive")
+	}
+	switch c.Printer {
+	case "", "simulator":
+	case "moonraker":
+		if c.MoonrakerURL == "" {
+			return errors.New("PAYPRINT_PRINTER=moonraker needs PAYPRINT_MOONRAKER_URL")
+		}
+	default:
+		return fmt.Errorf("PAYPRINT_PRINTER must be simulator or moonraker, not %q", c.Printer)
 	}
 	return nil
 }
@@ -127,14 +142,28 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 		st.Close()
 		return nil, fmt.Errorf("testnet backend: %w", err)
 	}
-	svc := service.New(st, backend, &printer.Simulator{LayerTime: cfg.LayerTime},
+	var pr printer.Printer = &printer.Simulator{LayerTime: cfg.LayerTime}
+	if cfg.Printer == "moonraker" {
+		// The stop sequence may contain newlines written as \n in .env.
+		m := &printer.Moonraker{URL: cfg.MoonrakerURL, APIKey: cfg.MoonrakerAPIKey, Source: st.GCode,
+			StopGCode: strings.ReplaceAll(cfg.MoonrakerStopGCode, `\n`, "\n")}
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		if err := m.Check(cctx); err != nil {
+			log.Warn("moonraker printer not ready; layers will be retried", "url", cfg.MoonrakerURL, "err", err)
+		} else {
+			log.Info("moonraker printer ready", "url", cfg.MoonrakerURL)
+		}
+		cancel()
+		pr = m
+	}
+	svc := service.New(st, backend, pr,
 		service.Config{PauseAfter: cfg.PauseAfter, StopAfter: cfg.StopAfter, CloseRetry: 2 * time.Second}, log)
 	if err := svc.Start(ctx); err != nil {
 		st.Close()
 		return nil, err
 	}
 	h := api.New(svc, api.Info{
-		Network: "testnet", Recipient: backend.Recipient(), Printer: "simulator",
+		Network: "testnet", Recipient: backend.Recipient(), Printer: pr.Name(), GCodeOnly: cfg.Printer == "moonraker",
 		WasmHash: backend.WasmHash(), Explorer: "https://stellar.expert/explorer/testnet",
 		LayerTimeMS: cfg.LayerTime.Milliseconds(), PauseAfterMS: cfg.PauseAfter.Milliseconds(), StopAfterMS: cfg.StopAfter.Milliseconds(),
 	}, web.Static(), log)

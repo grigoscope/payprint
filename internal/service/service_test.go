@@ -19,7 +19,7 @@ import (
 	"github.com/grigoscope/payprint/internal/store"
 )
 
-var testCfg = service.Config{PauseAfter: 80 * time.Millisecond, StopAfter: 250 * time.Millisecond, CloseRetry: 5 * time.Millisecond}
+var testCfg = service.Config{PauseAfter: 80 * time.Millisecond, StopAfter: 250 * time.Millisecond, CloseRetry: 5 * time.Millisecond, PrintRetry: 100 * time.Millisecond}
 
 type env struct {
 	t     *testing.T
@@ -30,6 +30,7 @@ type env struct {
 	pub   ed25519.PublicKey
 	priv  ed25519.PrivateKey
 	layer time.Duration
+	pr    printer.Printer // nil: simulator
 }
 
 func newEnv(t *testing.T) *env { return newEnvLayer(t, 5*time.Millisecond) }
@@ -50,7 +51,11 @@ func (e *env) start() {
 		e.t.Fatal(err)
 	}
 	e.st = st
-	e.svc = service.New(st, e.fake, &printer.Simulator{LayerTime: e.layer}, testCfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	var pr printer.Printer = &printer.Simulator{LayerTime: e.layer}
+	if e.pr != nil {
+		pr = e.pr
+	}
+	e.svc = service.New(st, e.fake, pr, testCfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err := e.svc.Start(context.Background()); err != nil {
 		e.t.Fatal(err)
 	}
