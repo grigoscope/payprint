@@ -10,6 +10,9 @@ thirty.
 
 Built for **Stellar Hacks: Full Orbit**. Runs on **Stellar testnet only**.
 
+**Live demo (testnet, nothing to install):** [payprint-production.up.railway.app](https://payprint-production.up.railway.app).
+Pick a model, press **Deposit and start printing**, then **Stop** at any layer.
+
 **Demo video (1 min, voiced):** [YouTube](https://youtu.be/FA_Kz3MtxbE) (also in the repo:
 [docs/payprint-demo.mp4](docs/payprint-demo.mp4)): order, per-layer
 payment, stop on a defect with fair settlement, a cheating payer caught by the
