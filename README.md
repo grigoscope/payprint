@@ -360,6 +360,8 @@ check that `contracts/channel.wasm` matches the pinned hash, `docker build`, and
 The testnet integration test is a separate manual workflow
 ([`testnet.yml`](.github/workflows/testnet.yml)), because it depends on public
 testnet services.
+[`live-demo.yml`](.github/workflows/live-demo.yml) runs the browser-less demo
+against the live demo once a day.
 
 The UI was driven against testnet from `docker compose up`, both in headless Chrome
 with WebGL (SwiftShader) and in a browser without WebGL (2D fallback). Covered: order,
