@@ -14,7 +14,7 @@ import (
 // New jobs are limited per client; reads and payments are not.
 func TestNewJobsAreLimitedPerClient(t *testing.T) {
 	h := newHarnessWith(t, service.Config{PauseAfter: time.Second, StopAfter: 2 * time.Second, CloseRetry: 5 * time.Millisecond},
-		&api.Limit{PerHour: 3, TrustProxy: true})
+		&api.Limit{PerHour: 3, ClientHeader: "X-Forwarded-For"})
 	var id string
 	for i := range 3 {
 		code, body := h.do("POST", "/jobs", map[string]string{"model": "cube"}, "X-Forwarded-For", "203.0.113.7")

@@ -16,9 +16,12 @@ import (
 // deploys too. Payments, stops and reads are not limited.
 type Limit struct {
 	PerHour int // new jobs and friendbot calls per client per hour; 0 means no limit
-	// TrustProxy takes the client address from the last X-Forwarded-For
-	// entry, the one the hosting proxy appends. Only behind such a proxy.
-	TrustProxy bool
+	// ClientHeader names the request header that carries the client address,
+	// set by a hosting proxy that overwrites any copy the client sends (on
+	// Railway: X-Real-IP). For X-Forwarded-For the last entry is used. Empty:
+	// the connection's address. Only behind such a proxy: otherwise clients
+	// pick their own address.
+	ClientHeader string
 
 	mu      sync.Mutex
 	clients map[string]*bucket
@@ -70,9 +73,9 @@ func (l *Limit) prune(now time.Time, rate float64) {
 }
 
 func (l *Limit) client(r *http.Request) string {
-	if l.TrustProxy {
-		if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
-			parts := strings.Split(xff[len(xff)-1], ",")
+	if l.ClientHeader != "" {
+		if vals := r.Header.Values(l.ClientHeader); len(vals) > 0 {
+			parts := strings.Split(vals[len(vals)-1], ",")
 			if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
 				return ip
 			}
