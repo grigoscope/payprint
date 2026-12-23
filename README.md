@@ -355,8 +355,7 @@ The live demo runs with these settings.
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs gofmt, go vet,
 staticcheck, `node --check` for the UI, the unit tests with `-race`, the build, a
-check that `contracts/channel.wasm` matches the pinned hash, `docker build`, and
-`make klipper`.
+check that `contracts/channel.wasm` matches the pinned hash, and `docker build`.
 The testnet integration test is a separate manual workflow
 ([`testnet.yml`](.github/workflows/testnet.yml)), because it depends on public
 testnet services.
