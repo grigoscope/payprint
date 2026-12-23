@@ -33,6 +33,7 @@ func config(t *testing.T, db string) app.Config {
 	cfg.WatchEvery = 2 * time.Second
 	cfg.PauseAfter = 20 * time.Second
 	cfg.StopAfter = 2 * time.Minute
+	cfg.LimitPerHour = 0 // the suite opens many jobs from one address
 	return cfg
 }
 

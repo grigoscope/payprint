@@ -87,6 +87,7 @@ paths:
         "200": { description: Replayed (same Idempotency-Key), content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
         "400": { $ref: "#/components/responses/Error" }
         "409": { description: Idempotency-Key already used for a different request, $ref: "#/components/responses/Error" }
+        "429": { description: "rate_limited: too many new jobs or friendbot calls from this client (PAYPRINT_LIMIT_PER_HOUR); see Retry-After", $ref: "#/components/responses/Error" }
   /jobs/gcode:
     post:
       operationId: uploadGCode
@@ -115,6 +116,7 @@ paths:
         "200": { description: Replayed (same Idempotency-Key), content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
         "400": { description: "bad_gcode: no extrusion, inches, binary G-code or more than 2000 layers", $ref: "#/components/responses/Error" }
         "413": { description: File larger than 20 MB, $ref: "#/components/responses/Error" }
+        "429": { description: "rate_limited: too many new jobs or friendbot calls from this client (PAYPRINT_LIMIT_PER_HOUR); see Retry-After", $ref: "#/components/responses/Error" }
   /jobs/{id}/preview:
     parameters: [{ $ref: "#/components/parameters/id" }]
     get:
@@ -178,6 +180,7 @@ paths:
         "409": { $ref: "#/components/responses/Error" }
         "422": { description: "payer_account_not_found (fund it with friendbot) or simulation_failed (usually not enough balance)", $ref: "#/components/responses/Error" }
         "502": { $ref: "#/components/responses/Error" }
+        "503": { description: "server_full: PAYPRINT_MAX_OPEN_JOBS jobs are in progress; the job stays new, retry later (Retry-After)", $ref: "#/components/responses/Error" }
   /jobs/{id}/channel/submit:
     parameters: [{ $ref: "#/components/parameters/id" }]
     post:
@@ -276,6 +279,7 @@ paths:
                   funded: { type: boolean }
                   address: { type: string }
         "400": { $ref: "#/components/responses/Error" }
+        "429": { description: "rate_limited: too many new jobs or friendbot calls from this client (PAYPRINT_LIMIT_PER_HOUR); see Retry-After", $ref: "#/components/responses/Error" }
         "502": { $ref: "#/components/responses/Error" }
   /jobs/{id}/pay:
     parameters: [{ $ref: "#/components/parameters/id" }]
