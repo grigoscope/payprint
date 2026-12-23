@@ -333,9 +333,10 @@ friendbot-funded account, so two guards keep one script from using up a public
 server: `PAYPRINT_LIMIT_PER_HOUR` (default 60) caps new jobs and friendbot calls per
 client address, answered with `429` and `Retry-After`; `PAYPRINT_MAX_OPEN_JOBS`
 (default 20) caps jobs in progress at once, answered with `503` while the job stays
-new and can be started later. Behind a hosting proxy set `PAYPRINT_TRUST_PROXY=true`,
-so the client address is the last `X-Forwarded-For` entry, the one the proxy appends.
-The live demo runs with these settings.
+new and can be started later. Behind a hosting proxy, `PAYPRINT_CLIENT_IP_HEADER`
+names the header the proxy puts the client address in. The live demo on Railway uses
+`X-Real-IP`: there the last `X-Forwarded-For` entry is one of Railway's edge nodes, not
+the client, which a test on the live demo showed.
 
 ## Tests and what was verified
 

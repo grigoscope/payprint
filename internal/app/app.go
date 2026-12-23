@@ -31,10 +31,10 @@ type Config struct {
 	RefundWait                                      uint32
 	DemoEndpoints                                   bool
 	// Public demo guards: new jobs and friendbot calls per client per hour,
-	// jobs in progress at once (0 = no limit), and whether the client
-	// address comes from X-Forwarded-For (behind a hosting proxy only).
+	// jobs in progress at once (0 = no limit), and the header a hosting
+	// proxy puts the client address in (empty: the connection's address).
 	LimitPerHour, MaxOpenJobs int
-	TrustProxy                bool
+	ClientIPHeader            string
 	// Printer is "simulator" (default) or "moonraker" (a Klipper printer
 	// that prints uploaded G-code).
 	Printer, MoonrakerURL, MoonrakerAPIKey, MoonrakerStopGCode string
@@ -96,8 +96,8 @@ func FromEnv() (Config, error) {
 			*dst = n
 		}
 	}
-	if v := os.Getenv("PAYPRINT_TRUST_PROXY"); v != "" {
-		c.TrustProxy = v == "true"
+	if v := os.Getenv("PAYPRINT_CLIENT_IP_HEADER"); v != "" {
+		c.ClientIPHeader = v
 	}
 	return c, c.Validate()
 }
@@ -185,7 +185,7 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 		WasmHash: backend.WasmHash(), Explorer: "https://stellar.expert/explorer/testnet",
 		LayerTimeMS: cfg.LayerTime.Milliseconds(), PauseAfterMS: cfg.PauseAfter.Milliseconds(), StopAfterMS: cfg.StopAfter.Milliseconds(),
 	}, web.Static(), log)
-	h.SetLimit(&api.Limit{PerHour: cfg.LimitPerHour, TrustProxy: cfg.TrustProxy})
+	h.SetLimit(&api.Limit{PerHour: cfg.LimitPerHour, ClientHeader: cfg.ClientIPHeader})
 	if cfg.DemoEndpoints {
 		h.EnableDemo(demoPayer{st: st, svc: svc, b: backend})
 	}

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -33,5 +34,18 @@ func TestLimitRefills(t *testing.T) {
 	}
 	if ok, _ := l.allow("a"); ok {
 		t.Fatal("bucket held more than PerHour")
+	}
+}
+
+// The client address comes from the configured header, else the connection.
+func TestLimitClientAddress(t *testing.T) {
+	r := httptest.NewRequest("POST", "/jobs", nil)
+	r.RemoteAddr = "10.0.0.5:4242"
+	r.Header.Set("X-Real-IP", "203.0.113.9")
+	r.Header.Set("X-Forwarded-For", "198.51.100.1, 100.64.0.7")
+	for header, want := range map[string]string{"": "10.0.0.5", "X-Real-IP": "203.0.113.9", "X-Forwarded-For": "100.64.0.7", "X-Missing": "10.0.0.5"} {
+		if got := (&Limit{ClientHeader: header}).client(r); got != want {
+			t.Errorf("header %q: client %s, want %s", header, got, want)
+		}
 	}
 }
