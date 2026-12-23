@@ -29,6 +29,7 @@ contract's `withdrawn` equals the signed amount and its `balance` is 0.
 make test          # unit + HTTP tests, race detector, no network
 make lint          # gofmt, go vet
 make integration   # testnet: full cycle, restart recovery, interrupted deploy (~2 min)
+make klipper       # Docker: a paid G-code job on Klipper + Moonraker, simulated MCU (~5 min)
 ```
 
 ## Layout

@@ -101,8 +101,8 @@ until it is paid. On a stop, a payment timeout or the payer's `close_start`, sen
 ends at the next chunk and a stop sequence runs: lift the nozzle 5 mm, heaters, fan
 and motors off (`PAYPRINT_MOONRAKER_STOP_GCODE` replaces it). A printer error (Klipper
 not homed, shut down) does not lose the layer: it is retried every 5 s, and the
-customer can stop at any time. This adapter is tested against a fake Moonraker, not
-yet on a physical printer.
+customer can stop at any time. The adapter is tested on unchanged Klipper and
+Moonraker with a simulated MCU (`make klipper`, below), not yet on a physical printer.
 
 **Environment variables:** none are required, and no secrets are needed. Optional
 settings (layer time, pause/stop timeouts, port, the operator's testnet seed) are listed
@@ -141,6 +141,7 @@ Other commands:
 |---|---|
 | `make test` | Unit and HTTP tests with the race detector (no network) |
 | `make integration` | Full cycle on testnet, restart recovery, interrupted deploy (~2 min) |
+| `make klipper` | A paid G-code job on Klipper + Moonraker with a simulated MCU, in Docker (~5 min; needs a few free CPU cores, so not in CI: on shared CI runners the emulated MCU falls behind and Klipper shuts down with "Timer too close") |
 | `make riskcheck` | Stage-0 check: deploy, sign in Go, compare with the contract's `prepare_commitment`, close |
 | `make run` | Server without Docker (`go build` + `./bin/payprint`) |
 | `make lint` | gofmt, go vet (CI also runs staticcheck) |
@@ -337,6 +338,7 @@ Secrets are never logged or returned by the API, and `.env` is git-ignored.
 | HTTP API, error codes, SSE replay | `internal/api` | no |
 | G-code: layer ranges cover the file exactly, Z hops, relative and absolute extrusion, grouping, limits | `internal/gcode` | no |
 | Real printer: each paid layer sent byte for byte then `M400`, nothing unpaid sent, stop mid-layer runs the stop sequence, printer errors retried, one job at a time | `internal/printer`, `internal/service` with a fake Moonraker | no |
+| On Klipper itself: after each paid layer the toolhead and extruder are exactly where the paid bytes end, an unpaid layer does not move the printer, Stop lifts the nozzle 5 mm and turns heaters, fan and motors off (read back from Klipper) | `make klipper`: unchanged Klipper and Moonraker, MCU emulated in simulavr ([`integration/klipper`](integration/klipper)) | no |
 | One transaction in flight per account (no shared sequence numbers when jobs settle together) | `internal/chain` with a fake RPC that enforces the sequence rule | no |
 | Wallet open: build, sign, hash check, submit; recovery if the send times out | `internal/service`, `internal/api` | no |
 | Full cycle, wallet payer (open and close_start from the payer's own key), unfunded payer and foreign signature refused, payer close_start, three jobs stopped at once settle on the first attempt, restart mid-job, interrupted deploy | `make integration` | testnet |
@@ -375,7 +377,8 @@ Stated plainly, so nothing here is mistaken for production-ready:
 
 * **The printer is simulated by default.** `printer.Simulator` waits
   `PAYPRINT_LAYER_TIME` per layer. The Moonraker adapter for real Klipper printers is
-  tested against a fake Moonraker only, not on hardware yet. It streams G-code
+  tested on unchanged Klipper and Moonraker with a simulated MCU (one microstep and
+  no thermal model, so heating is not waited for), not on hardware yet. It streams G-code
   through the API, so the printer stops briefly at every layer end (`M400`) and
   while the next layer is signed; a production driver would rather upload the file
   and gate layers with a Klipper macro. After a server restart mid-layer, that layer

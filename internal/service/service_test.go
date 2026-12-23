@@ -31,6 +31,7 @@ type env struct {
 	priv  ed25519.PrivateKey
 	layer time.Duration
 	pr    printer.Printer // nil: simulator
+	cfg   *service.Config // nil: testCfg
 }
 
 func newEnv(t *testing.T) *env { return newEnvLayer(t, 5*time.Millisecond) }
@@ -55,7 +56,11 @@ func (e *env) start() {
 	if e.pr != nil {
 		pr = e.pr
 	}
-	e.svc = service.New(st, e.fake, pr, testCfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	cfg := testCfg
+	if e.cfg != nil {
+		cfg = *e.cfg
+	}
+	e.svc = service.New(st, e.fake, pr, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err := e.svc.Start(context.Background()); err != nil {
 		e.t.Fatal(err)
 	}
