@@ -83,6 +83,9 @@ type Config struct {
 	StopAfter  time.Duration // no payment for this long: stop and close
 	CloseRetry time.Duration // first retry delay for a failed close (doubles, capped at 30s)
 	PrintRetry time.Duration // wait after a printer error before trying the layer again
+	// MaxOpen caps the jobs with a channel opening or open at once (each one
+	// is a deploy and a runner); 0 means no cap.
+	MaxOpen int
 }
 
 // Errors returned to API callers.
@@ -90,6 +93,8 @@ var (
 	ErrNotFound = store.ErrNotFound
 	ErrConflict = errors.New("conflict")
 	ErrBusy     = errors.New("operation in progress")
+	// ErrFull means MaxOpen jobs are in progress; try again later.
+	ErrFull = errors.New("too many jobs in progress")
 	// ErrNoWallet means the backend cannot open channels from a payer wallet.
 	ErrNoWallet = errors.New("wallet payments are not supported by this backend")
 )
@@ -267,24 +272,37 @@ func (s *Service) CreateGCodeJob(ctx context.Context, name string, data []byte, 
 	return got, created, err
 }
 
-// printerBusy refuses to open a second job on a real printer while another
-// one is open: one printer prints one part at a time. The simulator prints
-// any number of jobs side by side. Caller holds s.mu via update.
-func (s *Service) printerBusy(ctx context.Context, id string) error {
-	if g, ok := s.printer.(printer.GCodeOnly); !ok || !g.NeedsGCode() {
+// capacity decides whether job id may open a channel now. A real printer
+// prints one part at a time, so a second job is refused while another one
+// is open; the simulator prints any number side by side, up to MaxOpen.
+// Caller holds s.mu via update.
+func (s *Service) capacity(ctx context.Context, id string) error {
+	g, ok := s.printer.(printer.GCodeOnly)
+	onPrinter := ok && g.NeedsGCode()
+	if !onPrinter && s.cfg.MaxOpen <= 0 {
 		return nil
 	}
 	jobs, err := s.store.ActiveJobs(ctx)
 	if err != nil {
 		return err
 	}
+	open := 0
 	for _, o := range jobs {
+		if o.ID == id {
+			continue
+		}
 		switch o.State {
 		case job.StateOpening, job.StateReady, job.StatePrinting, job.StatePaused:
-			if o.ID != id {
+			if onPrinter {
 				return fmt.Errorf("%w: the printer is busy with job %s", ErrBusy, o.ID)
 			}
+			open++
+		case job.StateClosing:
+			open++ // a wallet deposit awaiting signature is not counted: it may never come
 		}
+	}
+	if s.cfg.MaxOpen > 0 && open >= s.cfg.MaxOpen {
+		return fmt.Errorf("%w: %d jobs are printing on this server; try again in a minute", ErrFull, open)
 	}
 	return nil
 }
@@ -314,7 +332,7 @@ func (s *Service) OpenChannel(ctx context.Context, id string, key [32]byte) (*jo
 	j, err := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
 		switch {
 		case j.State == job.StateNew:
-			if err := s.printerBusy(ctx, j.ID); err != nil {
+			if err := s.capacity(ctx, j.ID); err != nil {
 				return nil, err
 			}
 			j.State = job.StateOpening
@@ -379,7 +397,7 @@ func (s *Service) PrepareWalletOpen(ctx context.Context, id string, key [32]byte
 		if err := checkWalletOpen(j, key); err != nil {
 			return nil, err
 		}
-		if err := s.printerBusy(ctx, j.ID); err != nil {
+		if err := s.capacity(ctx, j.ID); err != nil {
 			return nil, err
 		}
 		j.State = job.StateSigning
@@ -419,7 +437,7 @@ func (s *Service) SubmitWalletOpen(ctx context.Context, id, signedTx string) (*j
 	j, err := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
 		switch j.State {
 		case job.StateSigning:
-			if err := s.printerBusy(ctx, j.ID); err != nil {
+			if err := s.capacity(ctx, j.ID); err != nil {
 				return nil, err
 			}
 		case job.StateOpening:

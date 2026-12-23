@@ -30,6 +30,11 @@ type Config struct {
 	LayerTime, PauseAfter, StopAfter, WatchEvery    time.Duration
 	RefundWait                                      uint32
 	DemoEndpoints                                   bool
+	// Public demo guards: new jobs and friendbot calls per client per hour,
+	// jobs in progress at once (0 = no limit), and whether the client
+	// address comes from X-Forwarded-For (behind a hosting proxy only).
+	LimitPerHour, MaxOpenJobs int
+	TrustProxy                bool
 	// Printer is "simulator" (default) or "moonraker" (a Klipper printer
 	// that prints uploaded G-code).
 	Printer, MoonrakerURL, MoonrakerAPIKey, MoonrakerStopGCode string
@@ -41,6 +46,7 @@ func Defaults() Config {
 		Addr: ":8080", DB: "data/payprint.db", RPCURL: chain.TestnetRPCURL, FriendbotURL: chain.TestnetFriendbotURL,
 		LayerTime: 4 * time.Second, PauseAfter: 15 * time.Second, StopAfter: 60 * time.Second, WatchEvery: 5 * time.Second,
 		RefundWait: 120, DemoEndpoints: true, Printer: "simulator",
+		LimitPerHour: 60, MaxOpenJobs: 20,
 	}
 }
 
@@ -80,6 +86,18 @@ func FromEnv() (Config, error) {
 	}
 	if v := os.Getenv("PAYPRINT_DEMO_ENDPOINTS"); v != "" {
 		c.DemoEndpoints = v == "true"
+	}
+	for k, dst := range map[string]*int{"PAYPRINT_LIMIT_PER_HOUR": &c.LimitPerHour, "PAYPRINT_MAX_OPEN_JOBS": &c.MaxOpenJobs} {
+		if v := os.Getenv(k); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return c, fmt.Errorf("%s: want a number >= 0, got %q", k, v)
+			}
+			*dst = n
+		}
+	}
+	if v := os.Getenv("PAYPRINT_TRUST_PROXY"); v != "" {
+		c.TrustProxy = v == "true"
 	}
 	return c, c.Validate()
 }
@@ -157,7 +175,7 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 		pr = m
 	}
 	svc := service.New(st, backend, pr,
-		service.Config{PauseAfter: cfg.PauseAfter, StopAfter: cfg.StopAfter, CloseRetry: 2 * time.Second}, log)
+		service.Config{PauseAfter: cfg.PauseAfter, StopAfter: cfg.StopAfter, CloseRetry: 2 * time.Second, MaxOpen: cfg.MaxOpenJobs}, log)
 	if err := svc.Start(ctx); err != nil {
 		st.Close()
 		return nil, err
@@ -167,6 +185,7 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 		WasmHash: backend.WasmHash(), Explorer: "https://stellar.expert/explorer/testnet",
 		LayerTimeMS: cfg.LayerTime.Milliseconds(), PauseAfterMS: cfg.PauseAfter.Milliseconds(), StopAfterMS: cfg.StopAfter.Milliseconds(),
 	}, web.Static(), log)
+	h.SetLimit(&api.Limit{PerHour: cfg.LimitPerHour, TrustProxy: cfg.TrustProxy})
 	if cfg.DemoEndpoints {
 		h.EnableDemo(demoPayer{st: st, svc: svc, b: backend})
 	}

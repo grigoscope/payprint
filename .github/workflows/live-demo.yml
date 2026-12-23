@@ -1,0 +1,22 @@
+# Runs the browser-less demo against the public live demo once a day and on
+# demand: two orders end to end on testnet, checked on-chain. A failed run
+# means the live demo (or testnet RPC/friendbot) needs a look.
+name: live-demo
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go run ./cmd/demo -server https://payprint-production.up.railway.app

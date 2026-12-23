@@ -35,18 +35,25 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
+	return newHarnessWith(t, service.Config{PauseAfter: time.Second, StopAfter: 2 * time.Second, CloseRetry: 5 * time.Millisecond}, nil)
+}
+
+// newHarnessWith is newHarness with a chosen service config and request limit.
+func newHarnessWith(t *testing.T, cfg service.Config, limit *api.Limit) *harness {
+	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "api.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	fake := fakechain.New()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := service.New(st, fake, &printer.Simulator{LayerTime: 5 * time.Millisecond},
-		service.Config{PauseAfter: time.Second, StopAfter: 2 * time.Second, CloseRetry: 5 * time.Millisecond}, log)
+	svc := service.New(st, fake, &printer.Simulator{LayerTime: 5 * time.Millisecond}, cfg, log)
 	if err := svc.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(api.New(svc, api.Info{Network: "testnet", Printer: "simulator", Explorer: "https://stellar.expert/explorer/testnet"}, nil, log))
+	h := api.New(svc, api.Info{Network: "testnet", Printer: "simulator", Explorer: "https://stellar.expert/explorer/testnet"}, nil, log)
+	h.SetLimit(limit)
+	srv := httptest.NewServer(h)
 	t.Cleanup(func() {
 		srv.CloseClientConnections()
 		srv.Close()

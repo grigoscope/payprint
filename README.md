@@ -328,6 +328,15 @@ picks it up if present. `PAYPRINT_RECIPIENT_SECRET` is the operator's **testnet*
 seed; if empty, one is generated on first start and kept in the SQLite volume.
 Secrets are never logged or returned by the API, and `.env` is git-ignored.
 
+**Running a public demo.** Every new job deploys its channel from a fresh
+friendbot-funded account, so two guards keep one script from using up a public
+server: `PAYPRINT_LIMIT_PER_HOUR` (default 60) caps new jobs and friendbot calls per
+client address, answered with `429` and `Retry-After`; `PAYPRINT_MAX_OPEN_JOBS`
+(default 20) caps jobs in progress at once, answered with `503` while the job stays
+new and can be started later. Behind a hosting proxy set `PAYPRINT_TRUST_PROXY=true`,
+so the client address is the last `X-Forwarded-For` entry, the one the proxy appends.
+The live demo runs with these settings.
+
 ## Tests and what was verified
 
 | Layer | How | Network |
@@ -335,7 +344,7 @@ Secrets are never logged or returned by the API, and `.env` is git-ignored.
 | Commitment encoding | golden bytes from on-chain `prepare_commitment` (Go test + in-browser self-test) | no |
 | Payment rules, all rejections | `internal/job`, `internal/service` (each rejection rule) | no |
 | Pause, timeout, stop, close retry, restart recovery, concurrency | `internal/service` with a test-only fake chain (`internal/fakechain`) | no |
-| HTTP API, error codes, SSE replay | `internal/api` | no |
+| HTTP API, error codes, SSE replay; per-client limit (a spoofed `X-Forwarded-For` does not help), cap on jobs in progress | `internal/api` | no |
 | G-code: layer ranges cover the file exactly, Z hops, relative and absolute extrusion, grouping, limits | `internal/gcode` | no |
 | Real printer: each paid layer sent byte for byte then `M400`, nothing unpaid sent, stop mid-layer runs the stop sequence, printer errors retried, one job at a time | `internal/printer`, `internal/service` with a fake Moonraker | no |
 | On Klipper itself: after each paid layer the toolhead and extruder are exactly where the paid bytes end, an unpaid layer does not move the printer, Stop lifts the nozzle 5 mm and turns heaters, fan and motors off (read back from Klipper) | `make klipper`: unchanged Klipper and Moonraker, MCU emulated in simulavr ([`integration/klipper`](integration/klipper)) | no |
@@ -350,6 +359,8 @@ check that `contracts/channel.wasm` matches the pinned hash, and `docker build`.
 The testnet integration test is a separate manual workflow
 ([`testnet.yml`](.github/workflows/testnet.yml)), because it depends on public
 testnet services.
+[`live-demo.yml`](.github/workflows/live-demo.yml) runs the browser-less demo
+against the live demo once a day.
 
 The UI was driven against testnet from `docker compose up`, both in headless Chrome
 with WebGL (SwiftShader) and in a browser without WebGL (2D fallback). Covered: order,

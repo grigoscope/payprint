@@ -55,6 +55,16 @@ type Server struct {
 	log         *slog.Logger
 	openTimeout time.Duration
 	mux         *http.ServeMux
+	limit       *Limit
+}
+
+// SetLimit caps the requests that create jobs, deploy channels or call
+// friendbot, per client (see Limit). Call before serving.
+func (s *Server) SetLimit(l *Limit) { s.limit = l }
+
+// limited applies the current limit at request time.
+func (s *Server) limited(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) { s.limit.wrap(h)(w, r) }
 }
 
 // New builds the handler. static may be nil.
@@ -63,8 +73,8 @@ func New(svc *service.Service, info Info, static fs.FS, log *slog.Logger) *Serve
 	s := &Server{svc: svc, info: info, log: log, openTimeout: 3 * time.Minute, mux: http.NewServeMux()}
 	s.mux.HandleFunc("GET /health", s.health)
 	s.mux.HandleFunc("GET /models", s.models)
-	s.mux.HandleFunc("POST /jobs", s.createJob)
-	s.mux.HandleFunc("POST /jobs/gcode", s.uploadGCode)
+	s.mux.HandleFunc("POST /jobs", s.limited(s.createJob))
+	s.mux.HandleFunc("POST /jobs/gcode", s.limited(s.uploadGCode))
 	s.mux.HandleFunc("GET /jobs/{id}/preview", s.preview)
 	s.mux.HandleFunc("GET /jobs/{id}", s.getJob)
 	s.mux.HandleFunc("POST /jobs/{id}/channel", s.openChannel)
@@ -357,7 +367,7 @@ func (s *Server) openChannel(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	j, err := s.svc.OpenChannel(ctx, r.PathValue("id"), key)
 	if err != nil {
-		if errors.Is(err, service.ErrNotFound) || errors.Is(err, service.ErrConflict) {
+		if errors.Is(err, service.ErrNotFound) || errors.Is(err, service.ErrConflict) || errors.Is(err, service.ErrBusy) || errors.Is(err, service.ErrFull) {
 			s.fail(w, err)
 			return
 		}
@@ -400,7 +410,7 @@ func (s *Server) submitChannel(w http.ResponseWriter, r *http.Request) {
 func (s *Server) walletFail(w http.ResponseWriter, err error) {
 	var se *chain.SimulationError
 	switch {
-	case errors.Is(err, service.ErrNotFound), errors.Is(err, service.ErrConflict), errors.Is(err, service.ErrBusy):
+	case errors.Is(err, service.ErrNotFound), errors.Is(err, service.ErrConflict), errors.Is(err, service.ErrBusy), errors.Is(err, service.ErrFull):
 		s.fail(w, err)
 	case errors.Is(err, service.ErrNoWallet):
 		writeErr(w, http.StatusBadRequest, "wallet_unsupported", err.Error())
@@ -428,7 +438,7 @@ type WalletTools interface {
 // EnableWallet registers the payer-wallet endpoints.
 func (s *Server) EnableWallet(t WalletTools, passphrase string) {
 	s.info.Wallet, s.info.NetworkPassphrase = true, passphrase
-	s.mux.HandleFunc("POST /testnet/fund", func(w http.ResponseWriter, r *http.Request) {
+	s.mux.HandleFunc("POST /testnet/fund", s.limited(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Address string `json:"address"`
 		}
@@ -446,7 +456,7 @@ func (s *Server) EnableWallet(t WalletTools, passphrase string) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"funded": true, "address": req.Address})
-	})
+	}))
 	s.mux.HandleFunc("POST /jobs/{id}/payer-tx", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Function string `json:"function"`
@@ -642,6 +652,9 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusConflict, "conflict", err.Error())
 	case errors.Is(err, service.ErrBusy):
 		writeErr(w, http.StatusConflict, "busy", err.Error())
+	case errors.Is(err, service.ErrFull):
+		w.Header().Set("Retry-After", "60")
+		writeErr(w, http.StatusServiceUnavailable, "server_full", err.Error())
 	default:
 		s.internal(w, err)
 	}
