@@ -18,7 +18,9 @@ klipper:
 	docker run -d --rm --name payprint-klipper -p 127.0.0.1:$(KLIPPER_PORT):7125 --tmpfs /tmp:noexec payprint-klipper
 	@for i in $$(seq 1 60); do curl -s 127.0.0.1:$(KLIPPER_PORT)/printer/info | grep -q '"state":"ready"' && break; sleep 2; done
 	PAYPRINT_KLIPPER_URL=http://127.0.0.1:$(KLIPPER_PORT) go test -tags=klipper -count=1 -timeout 30m -run TestGCodeJobOnKlipper -v ./internal/service/; \
-		status=$$?; docker stop payprint-klipper >/dev/null; exit $$status
+		status=$$?; \
+		if [ $$status -ne 0 ]; then docker exec payprint-klipper tail -n 80 /home/printer/printer_data/logs/klippy.log; fi; \
+		docker stop payprint-klipper >/dev/null; exit $$status
 
 # One-command demo without a browser; prints testnet tx hashes.
 demo:

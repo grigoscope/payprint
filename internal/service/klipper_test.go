@@ -13,6 +13,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -96,7 +97,18 @@ func TestGCodeJobOnKlipper(t *testing.T) {
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
-		t.Fatalf("timeout waiting for %s", what)
+		evs, _ := e.svc.Events(context.Background(), j.ID, 0)
+		var last []string
+		for _, ev := range evs[max(0, len(evs)-5):] {
+			last = append(last, ev.Type+" "+string(ev.Data))
+		}
+		info, _ := http.Get(url + "/printer/info")
+		var state []byte
+		if info != nil {
+			state, _ = io.ReadAll(io.LimitReader(info.Body, 400))
+			info.Body.Close()
+		}
+		t.Fatalf("timeout waiting for %s\nlast events: %s\nprinter: %s", what, strings.Join(last, "\n  "), state)
 		return nil
 	}
 

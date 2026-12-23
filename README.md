@@ -141,7 +141,7 @@ Other commands:
 |---|---|
 | `make test` | Unit and HTTP tests with the race detector (no network) |
 | `make integration` | Full cycle on testnet, restart recovery, interrupted deploy (~2 min) |
-| `make klipper` | A paid G-code job on Klipper + Moonraker with a simulated MCU, in Docker (~5 min) |
+| `make klipper` | A paid G-code job on Klipper + Moonraker with a simulated MCU, in Docker (~5 min; needs a few free CPU cores, so not in CI: on shared CI runners the emulated MCU falls behind and Klipper shuts down with "Timer too close") |
 | `make riskcheck` | Stage-0 check: deploy, sign in Go, compare with the contract's `prepare_commitment`, close |
 | `make run` | Server without Docker (`go build` + `./bin/payprint`) |
 | `make lint` | gofmt, go vet (CI also runs staticcheck) |
