@@ -3,6 +3,7 @@ import { FlatScene } from "./flatscene.js";
 import { networkId, signCommitment, selfTest, ed25519Supported } from "./commitment.js";
 import { createKey, loadKey } from "./keystore.js";
 import { connectWallet, signInWallet } from "./wallet.js";
+import { startTour, maybeStartTour } from "./tour.js";
 
 const $ = (id) => document.getElementById(id);
 const ACTIVE = ["ready", "printing", "paused"];
@@ -666,6 +667,7 @@ async function init() {
     if (f) uploadGCode(f.name, f);
   });
   $("sampleLink").addEventListener("click", useSample);
+  $("tourBtn").addEventListener("click", startTour);
   $("autopay").addEventListener("change", () => { render(); maybePay(); });
   $("verbose").addEventListener("change", (e) => document.querySelector(".log").classList.toggle("verbose", e.target.checked));
 
@@ -693,6 +695,7 @@ async function init() {
   showQuote();
   await resume();
   render();
+  maybeStartTour({ busy: !!state.job });
 }
 
 init().catch((e) => banner(`Startup failed: ${escapeHtml(e.stack || e.message)}`));
