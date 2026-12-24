@@ -31,6 +31,11 @@ func newMoonrakerEnv(t *testing.T) (*env, *moonrakertest.Fake) {
 	e.fake = fakechain.New()
 	e.pub, e.priv, _ = ed25519.GenerateKey(rand.Reader)
 	e.pr = &printer.Moonraker{URL: fake.URL, ChunkLines: 20, Source: func(ctx context.Context, id string) ([]byte, error) { return e.st.GCode(ctx, id) }}
+	// No test here is about payment timeouts: with testCfg's 250 ms, a slow
+	// runner closes an unpaid job mid-test.
+	cfg := testCfg
+	cfg.PauseAfter, cfg.StopAfter = time.Minute, 2*time.Minute
+	e.cfg = &cfg
 	e.start()
 	t.Cleanup(e.stop)
 	return e, fake
