@@ -163,16 +163,25 @@ func TestPrinterErrorIsRetried(t *testing.T) {
 	fake.Set(func(f *moonrakertest.Fake) { f.Fail = "Must home axis first" })
 	j := e.openGCodeJob()
 	e.payNext(j)
-	time.Sleep(50 * time.Millisecond)
-	evs, _ := e.svc.Events(context.Background(), j.ID, 0)
-	aborted := 0
-	for _, ev := range evs {
-		if ev.Type == "layer_aborted" {
-			aborted++
+	// Retries are spaced by PrintRetry: compare event times, not wall-clock
+	// sleeps, so a slow CI runner cannot fail the test.
+	var aborts []time.Time
+	deadline := time.Now().Add(5 * time.Second)
+	for len(aborts) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		evs, _ := e.svc.Events(context.Background(), j.ID, 0)
+		aborts = aborts[:0]
+		for _, ev := range evs {
+			if ev.Type == "layer_aborted" {
+				aborts = append(aborts, ev.At)
+			}
 		}
 	}
-	if aborted != 1 {
-		t.Fatalf("%d layer_aborted events in 50ms, want 1 (retry after %s)", aborted, testCfg.PrintRetry)
+	if len(aborts) < 2 {
+		t.Fatalf("%d layer_aborted events in 5s, want the layer tried again", len(aborts))
+	}
+	if gap := aborts[1].Sub(aborts[0]); gap < testCfg.PrintRetry {
+		t.Fatalf("tried again after %s, want at least %s", gap, testCfg.PrintRetry)
 	}
 	fake.Set(func(f *moonrakertest.Fake) { f.Fail = "" })
 	e.waitFor(j.ID, "layer 1 printed after the printer recovered", func(j *job.Job) bool { return j.PrintedLayers == 1 })

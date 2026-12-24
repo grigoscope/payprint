@@ -755,6 +755,12 @@ func (s *Service) run(id string, r *runner) error {
 			return nil
 		}
 		if printLayer != nil {
+			// The state was just read, so a wake sent before now is stale:
+			// left in the buffer, it would skip the retry wait below.
+			select {
+			case <-r.wake:
+			default:
+			}
 			failed, err := s.printOne(ctx, id, r, *printLayer)
 			if err != nil {
 				return err
