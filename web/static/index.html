@@ -21,6 +21,7 @@
       <li><span>2</span>Pay per printed layer</li>
       <li><span>3</span>Stop any time, get the rest back</li>
     </ol>
+    <button type="button" id="tourBtn" class="tour-btn" title="Show the guided tour">Tour</button>
   </header>
 
   <div id="banner" class="banner" hidden></div>
@@ -52,7 +53,7 @@
     </div>
 
     <aside class="panel">
-      <section class="card">
+      <section class="card" id="orderCard">
         <h2>1 · Order</h2>
         <select id="model" class="visually-hidden" aria-label="Model">
           <option value="cube">Cube 40 mm</option>
@@ -91,7 +92,7 @@
         <div class="hint" id="autopayHint">Turn off to stop paying: the printer pauses, then stops.</div>
       </section>
 
-      <section class="card">
+      <section class="card" id="paymentCard">
         <h2>2 · Payment</h2>
         <div class="split" id="amounts" hidden>
           <div class="kpi"><div class="k">Operator gets</div><div class="v" id="charged">-</div></div>
