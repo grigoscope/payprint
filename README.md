@@ -388,8 +388,18 @@ The wallet flow was driven the same way, with a test stub standing in for the
 extension: it answers the wallet SDK's `postMessage` protocol and signs with a
 throwaway testnet key outside the page. Covered: connect, network check, friendbot
 funding, deposit signed in the "wallet", printing, `close_start` signed in the
-"wallet", and the operator's close. The stub is not part of the repository, and the
-real Varial extension was not driven by automation.
+"wallet", and the operator's close. The stub is not part of the repository.
+
+The real Varial extension was then checked by hand on the live demo (Chrome, Varial
+on Testnet, a new account funded with friendbot): the channel deploy and deposit of
+3.6 XLM was signed in Varial and sent from the wallet's own account
+([open tx](https://stellar.expert/explorer/testnet/tx/70023a05e9cc67f297203cef0fd27129a464ed7fa71b04ef38b25d3e3803784d)),
+all 20 layers were signed in the browser and printed, and the operator closed the
+channel on-chain for 3.6 XLM
+([close tx](https://stellar.expert/explorer/testnet/tx/c61f0a9f8e0d0e9b14c86bf20ec8263ed14a9b939457040a289b924bcc85f0a9)).
+The wallet balance afterwards was exactly 10000 − 3.6 − the network fee. Stop with a
+refund and `close_start` were not repeated with the real extension (both are covered
+on testnet by the stub run and the integration tests).
 
 ![Wallet mode: the deposit was signed in the wallet; the channel's funder is the connected account](docs/img/ui-wallet.png)
 
