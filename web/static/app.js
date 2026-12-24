@@ -48,6 +48,34 @@ function xlm(stroops) {
   return `${whole}${frac ? "." + frac : ""} XLM`;
 }
 const fmt = (s) => `${xlm(s)}<small>${Number(s).toLocaleString("en-US")} stroops</small>`;
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+
+// Amounts count up to the new value; the final text is the exact xlm() string.
+function countTo(el, stroops, extra = "") {
+  const to = stroops === undefined || stroops === null ? null : Number(stroops);
+  const from = el.dataset.v === undefined ? null : Number(el.dataset.v);
+  el.dataset.v = to ?? "";
+  cancelAnimationFrame(el._raf);
+  const done = () => { el.innerHTML = xlm(stroops) + extra; };
+  if (to === null || from === null || from === to || calm.matches) return done();
+  const t0 = performance.now(), ms = 450;
+  const step = (t) => {
+    const k = Math.min(1, (t - t0) / ms), e = 1 - (1 - k) ** 3;
+    if (k >= 1) return done();
+    el.innerHTML = `${((from + (to - from) * e) / 1e7).toFixed(4)} XLM` + extra;
+    el._raf = requestAnimationFrame(step);
+  };
+  el._raf = requestAnimationFrame(step);
+}
+
+// The layer counter pops when a layer finishes.
+function setCount(n) {
+  const el = $("layerNow");
+  if (el.textContent === String(n)) return;
+  const grew = Number(el.textContent) < n;
+  el.textContent = n;
+  if (grew && !calm.matches) { el.classList.remove("pop"); void el.offsetWidth; el.classList.add("pop"); }
+}
 const short = (h) => (h ? `${h.slice(0, 8)}…${h.slice(-6)}` : "");
 
 // ---------- API ----------
@@ -130,19 +158,24 @@ function render() {
     $("layerTotal").textContent = q ? q.layers.length : 0;
     setBadge("idle");
     for (const id of ["deposit", "paid", "charged", "remaining", "paidLayers", "nextAmount"]) $(id).textContent = "-";
+    delete $("charged").dataset.v; delete $("remaining").dataset.v;
+    $("amounts").hidden = $("progress").hidden = true;
+    $("paymentEmpty").hidden = false;
     $("links").innerHTML = "";
     $("statusLine").textContent = "";
     $("progressPaid").style.width = $("progressPrinted").style.width = "0";
     $("closeStartWarn").hidden = true;
     return;
   }
-  $("layerNow").textContent = j.printed_layers;
+  setCount(j.printed_layers);
   $("layerTotal").textContent = j.layer_count;
+  $("amounts").hidden = $("progress").hidden = false;
+  $("paymentEmpty").hidden = true;
   setBadge(j.state, j.reason);
   $("deposit").innerHTML = fmt(j.deposit);
   $("paid").innerHTML = fmt(j.paid);
-  $("charged").innerHTML = xlm(j.charged ?? j.paid) + (j.charged < j.paid ? "<small>unfinished layer not charged</small>" : "");
-  $("remaining").innerHTML = xlm(j.remaining);
+  countTo($("charged"), j.charged ?? j.paid, j.charged < j.paid ? "<small>unfinished layer not charged</small>" : "");
+  countTo($("remaining"), j.remaining);
   $("statusLine").innerHTML = statusLine(j);
   $("paidLayers").textContent = `${j.paid_layers} / ${j.layer_count}`;
   $("nextAmount").innerHTML = j.next_amount ? fmt(j.next_amount) : "-";
@@ -260,8 +293,8 @@ function subscribe(jobId) {
   $("events").innerHTML = "";
   const es = new EventSource(`/jobs/${jobId}/events`);
   state.events = es;
-  es.onopen = () => { $("live").textContent = "live"; $("live").className = "live on"; };
-  es.onerror = () => { $("live").textContent = "reconnecting..."; $("live").className = "live"; };
+  es.onopen = () => { $("live").hidden = false; $("live").textContent = "live"; $("live").className = "live on"; };
+  es.onerror = () => { $("live").hidden = false; $("live").textContent = "reconnecting..."; $("live").className = "live"; };
   es.onmessage = () => {};
   const types = ["job_created", "awaiting_signature", "channel_opening", "channel_opened", "open_failed", "payment_accepted", "payment_rejected", "layer_started",
     "layer_printed", "layer_aborted", "paused", "resumed", "recovered", "close_start_detected", "stopping", "close_failed", "closed"];
@@ -467,7 +500,7 @@ function newOrder() {
   Object.assign(state, { job: null, quote: null, key: null, jobPayer: null, lastSigned: 0, printingIndex: 0 });
   delete state.models.gcode; // an upload is one order
   $("events").innerHTML = "";
-  $("live").textContent = "offline";
+  $("live").hidden = true;
   banner(null);
   showQuote();
   render();
