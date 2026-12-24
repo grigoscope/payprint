@@ -110,10 +110,17 @@ function go(n) {
   card.querySelectorAll(".tour-dots i").forEach((d, k) => d.classList.toggle("on", k === i));
   root.classList.toggle("centered", !t);
   root._target = t;
-  if (t) t.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
-  // Let a smooth scroll settle before measuring.
-  place();
-  setTimeout(place, 350);
+  if (t) {
+    t.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    // A newer scroll (fast clicks, a key held down) can cancel the smooth
+    // one: if the target is still off screen, jump to it.
+    clearTimeout(root._fix);
+    root._fix = setTimeout(() => {
+      if (root?._target !== t) return;
+      const r = t.getBoundingClientRect();
+      if (r.bottom < 40 || r.top > innerHeight - 40) t.scrollIntoView({ block: "center" });
+    }, 600);
+  }
   card.querySelector(".tour-next").focus({ preventScroll: true });
 }
 
@@ -168,6 +175,10 @@ export function startTour() {
   addEventListener("keydown", onKey, true);
   requestAnimationFrame(() => root.classList.add("show"));
   go(0);
+  // The highlight follows its target every frame: smooth scrolling, layout
+  // changes and late-loading content all move it.
+  const follow = () => { if (!root) return; place(); requestAnimationFrame(follow); };
+  requestAnimationFrame(follow);
 }
 
 function end() {
