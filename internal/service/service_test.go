@@ -721,3 +721,62 @@ func TestWalletSubmitFailureThatLandedIsRecovered(t *testing.T) {
 		t.Fatalf("recovered submit: %v %+v", err, j)
 	}
 }
+
+func TestAbandonedNewJobsAreDeleted(t *testing.T) {
+	cfg := testCfg
+	cfg.NewJobTTL = 100 * time.Millisecond
+	e := newEnv(t)
+	e.stop()
+	e.cfg = &cfg
+	e.start()
+	ctx := context.Background()
+
+	old, _, err := e.svc.CreateJob(ctx, "cube", "key-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := e.openJob()
+	stopped, _, err := e.svc.CreateJob(ctx, "cube", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.Stop(ctx, stopped.ID); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(cfg.NewJobTTL + 50*time.Millisecond)
+	fresh, _, err := e.svc.CreateJob(ctx, "cube", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.svc.PruneNewJobs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.Get(ctx, old.ID); !errors.Is(err, service.ErrNotFound) {
+		t.Fatalf("abandoned new job: err %v, want not found", err)
+	}
+	if evs, err := e.svc.Events(ctx, old.ID, 0); err != nil || len(evs) != 0 {
+		t.Fatalf("abandoned job events: %d, %v", len(evs), err)
+	}
+	for _, id := range []string{opened.ID, stopped.ID, fresh.ID} {
+		if _, err := e.svc.Get(ctx, id); err != nil {
+			t.Fatalf("job %s should stay: %v", id, err)
+		}
+	}
+	// The deleted job's idempotency key is free again.
+	again, created, err := e.svc.CreateJob(ctx, "cube", "key-1")
+	if err != nil || !created || again.ID == old.ID {
+		t.Fatalf("reuse key: created=%v id=%s err=%v", created, again.ID, err)
+	}
+
+	// A restart deletes what went stale while the server was down.
+	e.stop()
+	time.Sleep(cfg.NewJobTTL + 50*time.Millisecond)
+	e.start()
+	if _, err := e.svc.Get(ctx, fresh.ID); !errors.Is(err, service.ErrNotFound) {
+		t.Fatalf("after restart: err %v, want not found", err)
+	}
+	if _, err := e.svc.Get(ctx, opened.ID); err != nil {
+		t.Fatalf("opened job after restart: %v", err)
+	}
+}

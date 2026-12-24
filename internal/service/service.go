@@ -86,6 +86,9 @@ type Config struct {
 	// MaxOpen caps the jobs with a channel opening or open at once (each one
 	// is a deploy and a runner); 0 means no cap.
 	MaxOpen int
+	// NewJobTTL deletes jobs left new (priced, never opened: no channel, no
+	// money) this long after their last update; 0 keeps them.
+	NewJobTTL time.Duration
 }
 
 // Errors returned to API callers.
@@ -170,6 +173,44 @@ func (s *Service) Start(ctx context.Context) error {
 			s.startCloser(j.ID)
 		}
 		s.log.Info("recovered job", "job", j.ID, "state", j.State)
+	}
+	if s.cfg.NewJobTTL > 0 {
+		if err := s.PruneNewJobs(ctx); err != nil {
+			return err
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			t := time.NewTicker(pruneEvery)
+			defer t.Stop()
+			for {
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-t.C:
+					if err := s.PruneNewJobs(s.ctx); err != nil && s.ctx.Err() == nil {
+						s.log.Warn("prune new jobs failed", "err", err)
+					}
+				}
+			}
+		}()
+	}
+	return nil
+}
+
+const pruneEvery = 10 * time.Minute
+
+// PruneNewJobs deletes jobs that stayed new for NewJobTTL: abandoned orders
+// that never opened a channel, so they hold no money.
+func (s *Service) PruneNewJobs(ctx context.Context) error {
+	s.mu.Lock() // no job may leave new while it is being deleted
+	defer s.mu.Unlock()
+	n, err := s.store.DeleteNewJobs(ctx, s.now().Add(-s.cfg.NewJobTTL))
+	if err != nil {
+		return fmt.Errorf("prune new jobs: %w", err)
+	}
+	if n > 0 {
+		s.log.Info("deleted abandoned new jobs", "count", n, "older_than", s.cfg.NewJobTTL)
 	}
 	return nil
 }

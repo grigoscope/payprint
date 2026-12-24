@@ -336,7 +336,9 @@ client address, answered with `429` and `Retry-After`; `PAYPRINT_MAX_OPEN_JOBS`
 new and can be started later. Behind a hosting proxy, `PAYPRINT_CLIENT_IP_HEADER`
 names the header the proxy puts the client address in. The live demo on Railway uses
 `X-Real-IP`: there the last `X-Forwarded-For` entry is one of Railway's edge nodes, not
-the client, which a test on the live demo showed.
+the client, which a test on the live demo showed. Orders that are priced but never
+started hold no channel and no money; `PAYPRINT_NEW_JOB_TTL` (default `24h`, `0` keeps
+them) deletes them that long after their last change, at startup and every 10 minutes.
 
 ## Tests and what was verified
 

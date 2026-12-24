@@ -200,6 +200,55 @@ func (s *Store) ActiveJobs(ctx context.Context) ([]*job.Job, error) {
 	return out, rows.Err()
 }
 
+// DeleteNewJobs deletes jobs still new (priced, no channel, no money) whose
+// last update is before cutoff, with their events, files and idempotency
+// keys. It returns how many were deleted.
+func (s *Store) DeleteNewJobs(ctx context.Context, cutoff time.Time) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	rows, err := tx.QueryContext(ctx, `SELECT id, updated_at FROM jobs WHERE state = ?`, string(job.StateNew))
+	if err != nil {
+		return 0, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id, at string
+		if err := rows.Scan(&id, &at); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		t, err := time.Parse(time.RFC3339Nano, at)
+		if err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("job %s updated_at %q: %w", id, at, err)
+		}
+		if t.Before(cutoff) {
+			ids = append(ids, id)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		for _, q := range []string{
+			`DELETE FROM events WHERE job_id = ?`,
+			`DELETE FROM files WHERE job_id = ?`,
+			`DELETE FROM idempotency WHERE job_id = ?`,
+		} {
+			if _, err := tx.ExecContext(ctx, q, id); err != nil {
+				return 0, err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE id = ? AND state = ?`, id, string(job.StateNew)); err != nil {
+			return 0, err
+		}
+	}
+	return len(ids), tx.Commit()
+}
+
 // Events returns a job's events with seq > after.
 func (s *Store) Events(ctx context.Context, jobID string, after int64) ([]Event, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT seq, type, data, at FROM events WHERE job_id=? AND seq>? ORDER BY seq`, jobID, after)
