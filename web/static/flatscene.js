@@ -72,9 +72,9 @@ export class FlatScene {
       }
     });
     ctx.fillStyle = "#5d6678";
-    ctx.font = "11px system-ui";
+    ctx.font = "12px system-ui";
     ctx.textAlign = "right";
-    ctx.fillText("2D view (WebGL unavailable)", w - 14, h - 16);
+    ctx.fillText("2D view (WebGL unavailable)", w - 14, 24);
     ctx.textAlign = "left";
   }
 }

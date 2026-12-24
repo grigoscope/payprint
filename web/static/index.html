@@ -44,7 +44,7 @@
       </section>
 
       <section class="card log">
-        <h2>What's happening <span id="live" class="live">offline</span>
+        <h2>What's happening <span id="live" class="live" hidden></span>
           <label class="more"><input type="checkbox" id="verbose"> all events</label></h2>
         <ol id="events" reversed></ol>
         <div class="empty" id="eventsEmpty">Pick a model and start: progress shows up here.</div>
@@ -93,12 +93,13 @@
 
       <section class="card">
         <h2>2 · Payment</h2>
-        <div class="split">
+        <div class="split" id="amounts" hidden>
           <div class="kpi"><div class="k">Operator gets</div><div class="v" id="charged">-</div></div>
           <div class="kpi refund"><div class="k">Back to you</div><div class="v" id="remaining">-</div></div>
         </div>
-        <div id="progress" class="progress" title="Blue: paid. Gold: printed."><div id="progressPaid"></div><div id="progressPrinted"></div></div>
+        <div id="progress" class="progress" hidden title="Blue: paid. Gold: printed."><div id="progressPaid"></div><div id="progressPrinted"></div></div>
         <div id="statusLine" class="status-line"></div>
+        <div id="paymentEmpty" class="empty-note">What the operator gets and what comes back to you shows up here once the deposit is made.</div>
         <div id="closeStartWarn" class="warn" hidden></div>
         <details class="tech" id="tech">
           <summary>On-chain details</summary>
