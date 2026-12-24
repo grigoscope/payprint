@@ -215,7 +215,14 @@ func TestTimeoutWithoutAnyPaymentClosesWithoutTx(t *testing.T) {
 }
 
 func TestPaymentRejections(t *testing.T) {
+	// Long payment timeouts: the subtests take longer than testCfg.StopAfter
+	// on a slow runner, and a closed job rejects payments for another reason.
+	cfg := testCfg
+	cfg.PauseAfter, cfg.StopAfter = time.Minute, 2*time.Minute
 	e := newEnv(t)
+	e.stop()
+	e.cfg = &cfg
+	e.start()
 	j := e.openJob()
 	j = e.payNext(j) // layer 1 accepted
 	ctx := context.Background()
