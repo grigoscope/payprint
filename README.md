@@ -12,6 +12,8 @@ Built for **Stellar Hacks: Full Orbit**. Runs on **Stellar testnet only**.
 
 **Live demo (testnet, nothing to install):** [payprint-production.up.railway.app](https://payprint-production.up.railway.app).
 Pick a model, press **Deposit and start printing**, then **Stop** at any layer.
+On the first visit a short guided tour highlights each part of the page; the
+**Tour** button in the header replays it.
 
 **Demo video (1 min, voiced):** [YouTube](https://youtu.be/FA_Kz3MtxbE) (also in the repo:
 [docs/payprint-demo.mp4](docs/payprint-demo.mp4)): order, per-layer
@@ -319,7 +321,11 @@ The UI is a static page (vanilla JS, three.js r188 and the Varial wallet SDK ven
 private key is a non-extractable WebCrypto Ed25519 key kept in IndexedDB, so it
 survives a reload and never leaves the browser. It needs a browser with WebCrypto
 Ed25519 (Chrome 137+, Firefox 129+, Safari 17+). Without WebGL it falls back to a
-2D profile view. `/#watch=<job id>` is a read-only view.
+2D profile view. `/#watch=<job id>` is a read-only view. `tour.js` is the first-visit
+tour: nine steps, keyboard (← → Esc), shown once per browser and never over an order
+in progress.
+
+![The guided tour on the step about the 3D view: the rest of the page is dimmed, the viewer is outlined, the card explains per-layer signing and has Back / Next / Skip](docs/img/ui-tour.png)
 
 ## Configuration
 
@@ -373,6 +379,10 @@ closed on-chain with the expected amounts and no console errors. The G-code flow
 driven the same way: sample upload, printing, reload mid-job, Stop during layer 5
 (the operator got exactly layers 1-4 on-chain), once with the simulator and once with
 `PAYPRINT_PRINTER=moonraker` against a fake Moonraker (layers sent, stop sequence run).
+The screenshots in this README were retaken after the last UI change with a headless
+Chrome driven over the DevTools protocol, each from a real testnet order (the wallet
+screenshot is older: it needs the wallet stub). The tour was checked at 1280 and 375 px
+wide and in Chrome with WebGL.
 
 The wallet flow was driven the same way, with a test stub standing in for the
 extension: it answers the wallet SDK's `postMessage` protocol and signs with a
