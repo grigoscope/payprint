@@ -35,6 +35,9 @@ type Config struct {
 	// proxy puts the client address in (empty: the connection's address).
 	LimitPerHour, MaxOpenJobs int
 	ClientIPHeader            string
+	// NewJobTTL deletes jobs never opened (no channel, no money) this long
+	// after their last update; 0 keeps them.
+	NewJobTTL time.Duration
 	// Printer is "simulator" (default) or "moonraker" (a Klipper printer
 	// that prints uploaded G-code).
 	Printer, MoonrakerURL, MoonrakerAPIKey, MoonrakerStopGCode string
@@ -46,7 +49,7 @@ func Defaults() Config {
 		Addr: ":8080", DB: "data/payprint.db", RPCURL: chain.TestnetRPCURL, FriendbotURL: chain.TestnetFriendbotURL,
 		LayerTime: 4 * time.Second, PauseAfter: 15 * time.Second, StopAfter: 60 * time.Second, WatchEvery: 5 * time.Second,
 		RefundWait: 120, DemoEndpoints: true, Printer: "simulator",
-		LimitPerHour: 60, MaxOpenJobs: 20,
+		LimitPerHour: 60, MaxOpenJobs: 20, NewJobTTL: 24 * time.Hour,
 	}
 }
 
@@ -67,6 +70,7 @@ func FromEnv() (Config, error) {
 	dur := map[string]*time.Duration{
 		"PAYPRINT_LAYER_TIME": &c.LayerTime, "PAYPRINT_PAUSE_AFTER": &c.PauseAfter,
 		"PAYPRINT_STOP_AFTER": &c.StopAfter, "PAYPRINT_WATCH_EVERY": &c.WatchEvery,
+		"PAYPRINT_NEW_JOB_TTL": &c.NewJobTTL,
 	}
 	for k, dst := range dur {
 		if v := os.Getenv(k); v != "" {
@@ -106,6 +110,9 @@ func FromEnv() (Config, error) {
 func (c Config) Validate() error {
 	if c.PauseAfter <= 0 || c.PauseAfter >= c.StopAfter {
 		return errors.New("PAUSE_AFTER must be positive and shorter than STOP_AFTER")
+	}
+	if c.NewJobTTL < 0 {
+		return errors.New("PAYPRINT_NEW_JOB_TTL must not be negative")
 	}
 	if c.LayerTime <= 0 || c.WatchEvery <= 0 {
 		return errors.New("LAYER_TIME and WATCH_EVERY must be positive")
@@ -175,7 +182,7 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 		pr = m
 	}
 	svc := service.New(st, backend, pr,
-		service.Config{PauseAfter: cfg.PauseAfter, StopAfter: cfg.StopAfter, CloseRetry: 2 * time.Second, MaxOpen: cfg.MaxOpenJobs}, log)
+		service.Config{PauseAfter: cfg.PauseAfter, StopAfter: cfg.StopAfter, CloseRetry: 2 * time.Second, MaxOpen: cfg.MaxOpenJobs, NewJobTTL: cfg.NewJobTTL}, log)
 	if err := svc.Start(ctx); err != nil {
 		st.Close()
 		return nil, err
