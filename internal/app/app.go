@@ -190,6 +190,7 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 	h := api.New(svc, api.Info{
 		Network: "testnet", Recipient: backend.Recipient(), Printer: pr.Name(), GCodeOnly: cfg.Printer == "moonraker",
 		WasmHash: backend.WasmHash(), Explorer: "https://stellar.expert/explorer/testnet",
+		TxJSON:      "https://horizon-testnet.stellar.org/transactions",
 		LayerTimeMS: cfg.LayerTime.Milliseconds(), PauseAfterMS: cfg.PauseAfter.Milliseconds(), StopAfterMS: cfg.StopAfter.Milliseconds(),
 	}, web.Static(), log)
 	h.SetLimit(&api.Limit{PerHour: cfg.LimitPerHour, ClientHeader: cfg.ClientIPHeader})

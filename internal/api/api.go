@@ -36,6 +36,9 @@ type Info struct {
 	MaxGCodeBytes int    `json:"max_gcode_bytes"`
 	WasmHash      string `json:"wasm_hash,omitempty"`
 	Explorer      string `json:"explorer"`
+	// TxJSON is a second place to look a transaction up (Horizon JSON),
+	// for when the explorer is down: TxJSON + "/" + hash.
+	TxJSON string `json:"tx_json,omitempty"`
 	// Timing, so the UI can animate and show countdowns.
 	LayerTimeMS  int64 `json:"layer_time_ms,omitempty"`
 	PauseAfterMS int64 `json:"pause_after_ms,omitempty"`

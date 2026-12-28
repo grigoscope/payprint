@@ -203,6 +203,7 @@ Other commands:
 |---|---|
 | `port is already allocated` | Port 8080 is in use: `PAYPRINT_PORT=8090 docker compose up` |
 | Start fails with a friendbot or RPC error | Public testnet services are down or rate limiting. Wait a minute and press **Retry**; `curl https://friendbot.stellar.org` shows whether friendbot answers |
+| stellar.expert does not load | The explorer is down (it happened during the hackathon). In the UI each transaction has a **(JSON)** link to the same transaction on Horizon; for README hashes use `https://horizon-testnet.stellar.org/transactions/<hash>` |
 | Explorer links in this README return "not found" | Testnet was reset. `make demo` produces fresh hashes; the server re-uploads the contract wasm on start |
 | "This browser does not support WebCrypto Ed25519" | Use Chrome 137+, Firefox 129+ or Safari 17+, over `http://localhost` or https |
 | No 3D view, a flat profile instead | WebGL is unavailable in this browser; the 2D fallback shows the same state |

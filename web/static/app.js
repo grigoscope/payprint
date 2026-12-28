@@ -184,9 +184,11 @@ function render() {
   $("progressPrinted").style.width = `${(100 * j.printed_layers) / j.layer_count}%`;
 
   const links = [];
+  // A second link per transaction (raw Horizon JSON), in case the explorer is down.
+  const raw = (h) => (state.info?.tx_json && h ? ` <a class="raw" href="${state.info.tx_json}/${h}" target="_blank" rel="noopener" title="The same transaction as JSON from Horizon">(JSON)</a>` : "");
   if (j.links?.channel) links.push(`Channel <a href="${j.links.channel}" target="_blank" rel="noopener">${short(j.channel_id)}</a>`);
-  if (j.links?.open_tx) links.push(`Open + deposit tx <a href="${j.links.open_tx}" target="_blank" rel="noopener">${short(j.open_tx)}</a>`);
-  if (j.links?.close_tx) links.push(`Close tx <a href="${j.links.close_tx}" target="_blank" rel="noopener">${short(j.close_tx)}</a>`);
+  if (j.links?.open_tx) links.push(`Open + deposit tx <a href="${j.links.open_tx}" target="_blank" rel="noopener">${short(j.open_tx)}</a>${raw(j.open_tx)}`);
+  if (j.links?.close_tx) links.push(`Close tx <a href="${j.links.close_tx}" target="_blank" rel="noopener">${short(j.close_tx)}</a>${raw(j.close_tx)}`);
   $("links").innerHTML = links.map((l) => `<li>${l}</li>`).join("");
 
   const w = $("closeStartWarn");

@@ -43,6 +43,7 @@ paths:
                       wallet: { type: boolean, description: Payer wallet flow available }
                       network_passphrase: { type: string, description: Network wallets must sign for }
                       explorer: { type: string }
+                      tx_json: { type: string, description: "Horizon base URL; tx_json/<hash> shows a transaction when the explorer is down" }
   /models:
     get:
       operationId: listModels
