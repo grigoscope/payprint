@@ -46,6 +46,49 @@ layer:
 The same pattern fits other metered physical work, such as CNC or laser-cutting
 time or charging: pay per unit of verified progress, and stop at any unit.
 
+### Relation to MPP sessions
+
+Stellar's 2026 agentic-payments work includes MPP (Machine Payments Protocol). Its
+session intent on Stellar is built on the same
+[`one-way-channel`](https://github.com/stellar-experimental/one-way-channel)
+contract that PayPrint uses: the payer deposits once, signs cumulative off-chain
+commitments, and the recipient closes with the highest one while the rest goes back
+to the payer ([Stellar MPP channel guide](https://developers.stellar.org/docs/build/agentic-payments/mpp/channel-guide)).
+MPP meters API calls by machines. PayPrint applies the same channel to physical
+work: one commitment per printed layer, and the printer only moves after it.
+
+PayPrint does not speak the MPP wire protocol: it has its own JSON API
+([openapi.yaml](openapi.yaml)) and does not use the `@stellar/mpp` package. The
+channel and the commitment bytes are the same, so an MPP-style client (an agent
+ordering a print) is a plausible next step, not something built here. The MPP
+guide uses USDC; PayPrint deposits native XLM through its SAC, which the contract
+treats the same way.
+
+## What was built during Stellar Hacks: Full Orbit
+
+Everything in this repository was written during the hackathon. The repository
+starts with the first commit on 2026-12-21 21:25 UTC, after the build window opened
+on 2026-12-14; there was no earlier PayPrint code, prototype or design. The work went
+in as stage branches and pull requests, all visible in the
+[pull request history](https://github.com/grigoscope/payprint/pulls?q=is%3Apr).
+
+Not written by us, used as published, with licenses in [Licenses](#licenses):
+
+| Part | Source | How it is used |
+|---|---|---|
+| Payment channel contract | [`stellar-experimental/one-way-channel`](https://github.com/stellar-experimental/one-way-channel) at `25dea1b`, crate `contracts/channel` | Built unmodified to `contracts/channel.wasm` ([provenance and rebuild script](contracts/SOURCE.md)); PayPrint deploys and calls it |
+| Stellar Go SDK, SQLite driver and their dependencies | [go.mod](go.mod) | Normal Go modules |
+| three.js r188 | `web/static/vendor/three` | 3D layer view, copied unmodified |
+| Varial wallet SDK 7.0.0 | `web/static/vendor/varial` | Wallet connection and signing, copied unmodified |
+| Klipper and Moonraker | the `mainsail-crew/virtual-klipper-printer` image, pinned by digest in `integration/klipper/Dockerfile` | Only for the integration test of the printer adapter; pulled at test time, not in this repository |
+
+Everything else is PayPrint's own: the Go server (job and payment rules, settlement,
+commitment encoding, channel deploy/close and the `close_start` watcher, the
+simulated and Moonraker printers, G-code parsing and per-layer pricing, REST and SSE
+API, SQLite store), the browser app (commitment signing with WebCrypto, 3D and 2D
+views, wallet mode, guided tour), the sample models and G-code generator, the demo
+and test tools, the Docker setup, CI and the scheduled live-demo check.
+
 ## How to run
 
 Requirements: Docker with Compose v2, and internet access to Stellar testnet
