@@ -731,7 +731,9 @@ func TestWalletSubmitFailureThatLandedIsRecovered(t *testing.T) {
 
 func TestAbandonedNewJobsAreDeleted(t *testing.T) {
 	cfg := testCfg
-	cfg.NewJobTTL = 100 * time.Millisecond
+	// The fresh job below must stay younger than the TTL until the prune runs,
+	// even on a slow CI runner with -race, so the margin is generous.
+	cfg.NewJobTTL = time.Second
 	e := newEnv(t)
 	e.stop()
 	e.cfg = &cfg
@@ -765,9 +767,9 @@ func TestAbandonedNewJobsAreDeleted(t *testing.T) {
 	if evs, err := e.svc.Events(ctx, old.ID, 0); err != nil || len(evs) != 0 {
 		t.Fatalf("abandoned job events: %d, %v", len(evs), err)
 	}
-	for _, id := range []string{opened.ID, stopped.ID, fresh.ID} {
+	for name, id := range map[string]string{"opened": opened.ID, "stopped": stopped.ID, "fresh": fresh.ID} {
 		if _, err := e.svc.Get(ctx, id); err != nil {
-			t.Fatalf("job %s should stay: %v", id, err)
+			t.Fatalf("%s job %s should stay: %v", name, id, err)
 		}
 	}
 	// The deleted job's idempotency key is free again.
