@@ -168,6 +168,7 @@ function render() {
     $("statusLine").textContent = "";
     $("progressPaid").style.width = $("progressPrinted").style.width = "0";
     $("closeStartWarn").hidden = true;
+    $("chargeNote").hidden = true;
     return;
   }
   setCount(j.printed_layers);
@@ -177,7 +178,12 @@ function render() {
   setBadge(j.state, j.reason);
   $("deposit").innerHTML = fmt(j.deposit);
   $("paid").innerHTML = fmt(j.paid);
-  countTo($("charged"), j.charged ?? j.paid, j.charged < j.paid ? "<small>unfinished layer not charged</small>" : "");
+  // A stop during layer 1 has no earlier payment to settle on, so layer 1 is charged.
+  const minCharge = j.printed_layers === 0 && j.charged > 0 && (j.state === "closing" || j.state === "closed");
+  countTo($("charged"), j.charged ?? j.paid,
+    minCharge ? "<small>layer 1 is the minimum charge</small>"
+    : j.charged < j.paid ? "<small>unfinished layer not charged</small>" : "");
+  $("chargeNote").hidden = !minCharge;
   countTo($("remaining"), j.remaining);
   $("statusLine").innerHTML = statusLine(j);
   $("paidLayers").textContent = `${j.paid_layers} / ${j.layer_count}`;
@@ -258,7 +264,8 @@ function describe(e) {
     case "resumed": return ["Payment received, printing again", "good"];
     case "recovered": return ["Server restarted; your order was restored"];
     case "close_start_detected": return ["The payer tried to close the channel alone", "bad"];
-    case "stopping": return [`Stopping: operator gets ${xlm(d.paid)}, you get ${xlm(d.refund)} back` + (d.signed > d.paid ? " (the unfinished layer is not charged)" : "")];
+    case "stopping": return [`Stopping: operator gets ${xlm(d.paid)}, you get ${xlm(d.refund)} back` + (d.printed_layers === 0 && d.paid > 0 ? " (stopped during layer 1: layer 1 is the minimum charge)"
+      : d.signed > d.paid ? " (the unfinished layer is not charged)" : "")];
     case "close_failed": return [`Settlement attempt ${d.attempt} failed, retrying`, "bad"];
     case "closed": return [d.tx ? `Settled on-chain: operator ${xlm(d.paid)}, back to you ${xlm(d.refund)}` : "Done, nothing to settle", "good"];
     default: return [e.type, "", true];
@@ -594,8 +601,8 @@ function showQuote() {
   const prices = q.layers.map((l) => l.price);
   const lo = prices.reduce((a, b) => (a < b ? a : b)), hi = prices.reduce((a, b) => (a > b ? a : b));
   $("quote").innerHTML = model === "gcode"
-    ? `Deposit <b>${xlm(q.deposit)}</b>, <b>${xlm(lo)}</b> to <b>${xlm(hi)}</b> per layer by filament and machine time. Unprinted layers come back.`
-    : `Deposit <b>${xlm(q.deposit)}</b>, from <b>${xlm(prices[0])}</b> per layer. Unprinted layers come back.`;
+    ? `Deposit <b>${xlm(q.deposit)}</b>, <b>${xlm(lo)}</b> to <b>${xlm(hi)}</b> per layer by filament and machine time. Layer 1 is always charged; unprinted layers come back.`
+    : `Deposit <b>${xlm(q.deposit)}</b>, from <b>${xlm(prices[0])}</b> per layer. Layer 1 is always charged; unprinted layers come back.`;
   render();
 }
 
