@@ -22,6 +22,27 @@ watcher, your own G-code, a real Klipper printer.
 
 ![PayPrint UI: a vase paused after 2 of 30 layers because the next layer was not signed; printed layers are solid, unpaid layers are a wireframe; the panel shows what the operator gets and what goes back to the customer](docs/img/vase-3d.png)
 
+## For judges: check it in 3 minutes
+
+| Step | What to do | What you should see |
+|---|---|---|
+| 1. Live demo | Open [payprint-production.up.railway.app](https://payprint-production.up.railway.app), press **Deposit and start printing**, then **Stop** after a few layers | Layers turn gold as they are paid; after Stop the panel shows what the operator got and what came back, and **On-chain details** links the open and close transactions |
+| 2. Without a browser | `go run ./cmd/demo -server https://payprint-production.up.railway.app` | A full order against the live demo with testnet transaction hashes, ending in `DEMO OK` |
+| 3. Run it yourself | `docker compose up`, then open http://localhost:8080 | The same app with its own operator account, created on testnet at first start ([How to run](#how-to-run)) |
+| 4. Tests | `make test` (unit, `-race`, no network); `make integration` (testnet, 3-5 min) | All pass; what each layer covers is in [Tests and what was verified](#tests-and-what-was-verified) |
+| 5. On-chain evidence | [Testnet evidence](#testnet-evidence) | The contract, its wasm hash and the open / close transactions of each scenario, all on testnet |
+
+Where each judging question is answered:
+
+* **Working product:** the steps above; [Rules the server enforces](#rules-the-server-enforces);
+  what is simulated or not built: [Limitations and what is mocked](#limitations-and-what-is-mocked).
+* **Innovation:** paying physical work per unit of progress over a payment channel,
+  [What happens on-chain](#what-happens-on-chain), [Relation to MPP sessions](#relation-to-mpp-sessions).
+* **Market fit:** [Who it is for and why](#who-it-is-for-and-why).
+* **Code quality:** [Architecture](#architecture), [Tests and what was verified](#tests-and-what-was-verified),
+  CI on every PR.
+* **Hackathon scope:** [What was built during Stellar Hacks: Full Orbit](#what-was-built-during-stellar-hacks-full-orbit).
+
 ## Who it is for and why
 
 Remote and on-demand printing (print farms, makerspaces, marketplaces that route
