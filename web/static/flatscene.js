@@ -2,7 +2,7 @@
 // with hardware acceleration off): the part drawn in isometric projection on a
 // plain 2D canvas, with the same colours as the 3D view. Same interface as
 // PrintScene. Open the page with ?view=2d to force it.
-import { layerHeightMM } from "./scene-util.js";
+import { layerHeightMM, spaghetti } from "./scene-util.js";
 
 const COS30 = Math.cos(Math.PI / 6), SIN30 = 0.5;
 const BEAD = 0.45; // extrusion width for G-code toolpaths, mm
@@ -54,7 +54,14 @@ export class FlatScene {
     // Like the 3D view, new layers start unprinted until the next update.
     this.view = { printed: 0, printingIndex: 0, defect: false };
     this.printing = null;
+    this.defectLayer = 0;
     this.cache = null;
+    this.dirty = true;
+  }
+
+  /** Shows a simulated defect on layer n (1-based); 0 removes it. */
+  setDefect(n) {
+    this.defectLayer = n;
     this.dirty = true;
   }
 
@@ -126,7 +133,36 @@ export class FlatScene {
       ctx.restore();
     }
     ctx.drawImage(this.cache.above, 0, 0, this.w, this.h);
+    if (this.defectLayer) this.drawSpaghetti(ctx, this.defectLayer);
     this.label();
+  }
+
+  /** Loose strands of filament on top of layer n. */
+  drawSpaghetti(ctx, n) {
+    const s = this.layers[n - 1]?.shape;
+    if (!s) return;
+    let hw, hd;
+    if (s.kind === "square") hw = hd = s.size_mm / 2;
+    else if (s.kind === "path") { hw = (s.width_um || 20000) / 2000; hd = (s.depth_um || 20000) / 2000; }
+    else hw = hd = s.outer_mm;
+    const y0 = this.ys[n - 1] + layerHeightMM(s);
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    for (const [w, c] of [[Math.max(2.5, 0.9 * this.k), "rgba(60,30,0,0.55)"], [Math.max(1.5, 0.55 * this.k), "#fcd34d"]]) {
+      ctx.lineWidth = w;
+      ctx.strokeStyle = c;
+      for (const pts of spaghetti(hw, hd, n)) {
+        const q = pts.map(([x, y, z]) => this.p(x, y0 + y, z));
+        ctx.beginPath();
+        ctx.moveTo(...q[0]);
+        for (let i = 1; i + 1 < q.length; i++) {
+          const mx = (q[i][0] + q[i + 1][0]) / 2, my = (q[i][1] + q[i + 1][1]) / 2;
+          ctx.quadraticCurveTo(q[i][0], q[i][1], mx, my);
+        }
+        ctx.lineTo(...q[q.length - 1]);
+        ctx.stroke();
+      }
+    }
   }
 
   /** Pre-renders the bed and every layer below / above the layer in progress. */

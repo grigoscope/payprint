@@ -34,7 +34,8 @@
           <div class="big"><span id="layerNow">0</span><small> / <span id="layerTotal">0</span></small></div>
           <div class="label">layers printed</div>
           <div id="stateBadge" class="badge state-idle">idle</div>
-          <div id="chargeNote" class="note" hidden>Stopped during layer 1: layer 1 is the minimum charge, the rest came back.</div>
+          <div id="defectNote" class="note bad" hidden></div>
+          <div id="chargeNote" class="note" hidden><span class="long">Stopped during layer 1: l</span><span class="short">L</span>ayer 1 is the minimum charge<span class="long">, the rest came back</span>.</div>
         </div>
         <ul class="legend" aria-label="Legend">
           <li><i class="sw printed"></i>printed and paid</li>
@@ -85,6 +86,7 @@
 
         <div class="actions">
           <button id="startBtn" class="primary" disabled>Deposit and start printing</button>
+          <button id="defectBtn" class="subtle" hidden title="Shows a failed layer in the view, so you can try Stop. The printer itself is not affected.">Simulate a defect on this layer</button>
           <button id="stopBtn" class="danger" disabled hidden>Stop: defect spotted</button>
           <button id="newBtn" hidden>New order</button>
         </div>

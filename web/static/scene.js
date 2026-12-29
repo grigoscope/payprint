@@ -2,7 +2,7 @@
 // layer being printed extrudes upward, unpaid layers are a faint ghost.
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { layerHeightMM } from "./scene-util.js";
+import { layerHeightMM, spaghetti } from "./scene-util.js";
 
 const MM = 0.1; // scene units per millimetre
 const BEAD = 0.45; // extrusion width for G-code toolpaths, mm
@@ -73,7 +73,9 @@ export class PrintScene {
       ghost: new THREE.MeshBasicMaterial({ color: 0x94a3b8, wireframe: true, transparent: true, opacity: 0.12 }),
       ghostPath: new THREE.MeshBasicMaterial({ color: 0x94a3b8, transparent: true, opacity: 0.07, depthWrite: false, side: THREE.DoubleSide }),
       defect: new THREE.MeshStandardMaterial({ color: 0xb91c1c, roughness: 0.6 }),
+      spaghetti: new THREE.MeshStandardMaterial({ color: 0xfcd34d, roughness: 0.5 }),
     };
+    this.defect = null; // simulated defect: a group of filament strands
     this.layers = [];
     this.printing = null; // { index, started, duration }
 
@@ -94,6 +96,7 @@ export class PrintScene {
    * toolpath outline of an uploaded G-code job (GET /jobs/{id}/preview).
    */
   setLayers(layers, preview) {
+    this.setDefect(0);
     for (const l of this.layers) {
       this.scene.remove(l.mesh);
       l.mesh.geometry.dispose();
@@ -138,6 +141,28 @@ export class PrintScene {
     this.camera.far = Math.max(100, 10 * d);
     this.camera.updateProjectionMatrix();
     this.controls.target.set(0, top / 2.2, 0);
+  }
+
+  /** Shows a simulated defect on top of layer n (1-based); 0 removes it. */
+  setDefect(n) {
+    if (this.defect) {
+      this.scene.remove(this.defect);
+      for (const m of this.defect.children) m.geometry.dispose();
+      this.defect = null;
+    }
+    const l = this.layers[n - 1];
+    if (!n || !l) return;
+    l.mesh.geometry.computeBoundingBox();
+    const bb = l.mesh.geometry.boundingBox;
+    const hw = Math.max(0.5, (bb.max.x - bb.min.x) / 2 / MM), hd = Math.max(0.5, (bb.max.z - bb.min.z) / 2 / MM);
+    const cx = (bb.max.x + bb.min.x) / 2, cz = (bb.max.z + bb.min.z) / 2;
+    const top = l.mesh.position.y + l.height;
+    this.defect = new THREE.Group();
+    for (const pts of spaghetti(hw, hd, n)) {
+      const curve = new THREE.CatmullRomCurve3(pts.map(([x, y, z]) => new THREE.Vector3(cx + x * MM, top + y * MM, cz + z * MM)));
+      this.defect.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 48, 0.03, 6, false), this.materials.spaghetti));
+    }
+    this.scene.add(this.defect);
   }
 
   /**

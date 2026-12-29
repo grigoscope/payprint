@@ -20,6 +20,7 @@ const state = {
   paying: false,
   lastSigned: 0,
   printingIndex: 0,
+  defectLayer: 0,    // layer with a simulated defect (view only), 0: none
   events: null,
   busy: false,
   wallet: null,     // connected wallet account (G...), if any
@@ -127,6 +128,9 @@ function render() {
   $("startBtn").textContent = walletMode && !state.wallet ? "Connect a wallet to start" : walletMode ? "Sign deposit in wallet and start" : "Deposit and start printing";
   $("newBtn").hidden = !(j && j.state === "closed") || state.watchOnly;
   $("stopBtn").hidden = !j || !STOPPABLE.includes(j.state);
+  $("defectBtn").hidden = !j || j.state !== "printing" || state.watchOnly || !!state.defectLayer;
+  $("stopBtn").classList.toggle("attn", !!state.defectLayer && !!j && STOPPABLE.includes(j.state));
+  $("defectNote").hidden = !state.defectLayer || !j || !STOPPABLE.includes(j.state);
   $("stopBtn").disabled = busy || !j || !STOPPABLE.includes(j.state) || state.watchOnly;
   const locked = busy || !!(j && j.state !== "closed") || state.watchOnly;
   $("model").disabled = locked;
@@ -266,6 +270,7 @@ function describe(e) {
     case "close_start_detected": return ["The payer tried to close the channel alone", "bad"];
     case "stopping": return [`Stopping: operator gets ${xlm(d.paid)}, you get ${xlm(d.refund)} back` + (d.printed_layers === 0 && d.paid > 0 ? " (stopped during layer 1: layer 1 is the minimum charge)"
       : d.signed > d.paid ? " (the unfinished layer is not charged)" : "")];
+    case "defect_simulated": return [`Defect on layer ${d.layer} (simulated): filament spaghetti`, "bad"];
     case "close_failed": return [`Settlement attempt ${d.attempt} failed, retrying`, "bad"];
     case "closed": return [d.tx ? `Settled on-chain: operator ${xlm(d.paid)}, back to you ${xlm(d.refund)}` : "Done, nothing to settle", "good"];
     default: return [e.type, "", true];
@@ -439,6 +444,24 @@ async function retryOpen() {
   }
 }
 
+/**
+ * Demo aid: draws a failed layer ("spaghetti") on the layer in progress, so a
+ * visitor sees why they would press Stop. View only: the order, the printer
+ * and the payments are not affected.
+ */
+function simulateDefect() {
+  const j = state.job;
+  if (!j || j.state !== "printing" || state.defectLayer) return;
+  const n = state.printingIndex || Math.min(j.printed_layers + 1, j.layer_count);
+  state.defectLayer = n;
+  scene.setDefect(n);
+  logEvent({ type: "defect_simulated", at: new Date().toISOString(), data: { layer: n } });
+  // The long part is hidden on narrow screens, where the note would cover the part.
+  $("defectNote").innerHTML = `<b>Layer ${n} failed</b> (simulated)<span class="long">: the filament came loose</span>. Press <b>Stop</b><span class="long">: you pay for the layers printed so far, the layer in progress and the rest come back`
+    + (n === 1 ? " (layer 1 is the minimum charge)" : "") + "</span>.";
+  render();
+}
+
 async function stop() {
   state.busy = true;
   render();
@@ -509,7 +532,8 @@ async function fund() {
 function newOrder() {
   if (state.events) state.events.close();
   localStorage.removeItem(CURRENT_KEY);
-  Object.assign(state, { job: null, quote: null, key: null, jobPayer: null, lastSigned: 0, printingIndex: 0 });
+  Object.assign(state, { job: null, quote: null, key: null, jobPayer: null, lastSigned: 0, printingIndex: 0, defectLayer: 0 });
+  scene.setDefect(0);
   delete state.models.gcode; // an upload is one order
   $("events").innerHTML = "";
   $("live").hidden = true;
@@ -666,6 +690,7 @@ window.addEventListener("hashchange", () => location.reload());
 async function init() {
   $("startBtn").addEventListener("click", start);
   $("stopBtn").addEventListener("click", stop);
+  $("defectBtn").addEventListener("click", simulateDefect);
   $("newBtn").addEventListener("click", newOrder);
   $("closeStartBtn").addEventListener("click", payerCloseStart);
   $("connectBtn").addEventListener("click", connect);
