@@ -145,6 +145,8 @@ failed layer (loose strands of filament) on the part and makes **Stop** pulse, s
 can see the moment a customer would stop. It changes only the view: the printer, the
 payments and the settlement work exactly as without it.
 
+![Simulated defect on layer 5 of the cube: loose strands of filament on the part, a note on the view says what Stop will settle, Stop pulses, the log shows the defect](docs/img/ui-defect.png)
+
 **Your own G-code.** The third card, **Your G-code**, takes a sliced plain-text
 G-code file from any slicer (PrusaSlicer, Orca, Cura, ...), up to 20 MB. No file at hand?
 **Use a sample cup** loads [`hex-cup.gcode`](web/static/samples/hex-cup.gcode), a
