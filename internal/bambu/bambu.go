@@ -64,13 +64,13 @@ type Printer struct {
 	lastErr string
 	running bool
 
-	job      string
-	file     string
-	gcode    []byte
-	md5      string
-	layers   int
-	started  bool
-	printed  int
+	job     string
+	file    string
+	gcode   []byte
+	md5     string
+	layers  int
+	started bool
+	printed int
 }
 
 // Name describes the printer.
