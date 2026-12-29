@@ -49,9 +49,13 @@ func ConfigPath() (string, error) {
 	return filepath.Join(dir, "PayPrintAgent", "config.json"), nil
 }
 
+// DefaultServer is the server a fresh install connects to; set at build
+// time with -ldflags "-X github.com/grigoscope/payprint/internal/agent.DefaultServer=https://...".
+var DefaultServer = ""
+
 // LoadConfig reads the saved config, or returns defaults.
 func LoadConfig(path string) Config {
-	c := Config{Mode: "sim", Model: "H2S", StartMethod: bambu.StartProject}
+	c := Config{Server: DefaultServer, Mode: "sim", Model: "H2S", StartMethod: bambu.StartProject}
 	if b, err := os.ReadFile(path); err == nil {
 		_ = json.Unmarshal(b, &c)
 	}
