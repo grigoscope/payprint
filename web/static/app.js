@@ -456,8 +456,9 @@ function simulateDefect() {
   state.defectLayer = n;
   scene.setDefect(n);
   logEvent({ type: "defect_simulated", at: new Date().toISOString(), data: { layer: n } });
-  $("defectNote").innerHTML = `<b>Layer ${n} failed</b> (simulated): the filament came loose. Press <b>Stop</b>: you pay for the layers printed so far, the layer in progress and the rest come back`
-    + (n === 1 ? " (layer 1 is the minimum charge)." : ".");
+  // The long part is hidden on narrow screens, where the note would cover the part.
+  $("defectNote").innerHTML = `<b>Layer ${n} failed</b> (simulated)<span class="long">: the filament came loose</span>. Press <b>Stop</b><span class="long">: you pay for the layers printed so far, the layer in progress and the rest come back`
+    + (n === 1 ? " (layer 1 is the minimum charge)" : "") + "</span>.";
   render();
 }
 
