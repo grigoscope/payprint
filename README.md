@@ -206,7 +206,7 @@ Other commands:
 | stellar.expert does not load | The explorer is down (it happened during the hackathon). In the UI each transaction has a **(JSON)** link to the same transaction on Horizon; for README hashes use `https://horizon-testnet.stellar.org/transactions/<hash>` |
 | Explorer links in this README return "not found" | Testnet was reset. `make demo` produces fresh hashes; the server re-uploads the contract wasm on start |
 | "This browser does not support WebCrypto Ed25519" | Use Chrome 137+, Firefox 129+ or Safari 17+, over `http://localhost` or https |
-| No 3D view, a flat profile instead | WebGL is unavailable in this browser; the 2D fallback shows the same state |
+| "2D view (WebGL unavailable)" in the corner | WebGL is unavailable in this browser (common in VMs and remote desktops); the isometric 2D fallback shows the same state with the same colours, only without rotation. `?view=2d` forces it |
 | "No Varial / Freighter wallet extension found" | Install the extension and reload, or use the demo payer |
 | "The wallet is on PUBLIC; switch it to Testnet" | In Varial choose the Testnet network, then connect again |
 | "payer account does not exist on testnet yet" | Press **Fund with friendbot** |
@@ -337,7 +337,7 @@ internal/testnet    service.Channels on testnet + close_start watcher
 internal/gcode      G-code slicer: layer byte ranges, filament, machine time, toolpath preview
 internal/printer    Printer interface: Simulator, and Moonraker (Klipper) for a real printer
 internal/app        wiring shared by server, demo and integration test
-web/static          index.html, app.js, commitment.js, keystore.js, wallet.js (Varial), scene.js (Three.js), flatscene.js (2D fallback)
+web/static          index.html, app.js, commitment.js, keystore.js, wallet.js (Varial), scene.js (Three.js), flatscene.js (isometric 2D fallback)
 contracts           channel.wasm (pinned upstream build), SOURCE.md
 integration         testnet tests (build tag `integration`)
 ```
@@ -364,8 +364,8 @@ API (full spec in [`openapi.yaml`](openapi.yaml)):
 The UI is a static page (vanilla JS, three.js r188 and the Varial wallet SDK vendored). The commitment
 private key is a non-extractable WebCrypto Ed25519 key kept in IndexedDB, so it
 survives a reload and never leaves the browser. It needs a browser with WebCrypto
-Ed25519 (Chrome 137+, Firefox 129+, Safari 17+). Without WebGL it falls back to a
-2D profile view. `/#watch=<job id>` is a read-only view. `tour.js` is the first-visit
+Ed25519 (Chrome 137+, Firefox 129+, Safari 17+). Without WebGL (or with `?view=2d`) it falls back
+to an isometric 2D view drawn on a plain canvas. `/#watch=<job id>` is a read-only view. `tour.js` is the first-visit
 tour: nine steps, keyboard (← → Esc), shown once per browser and never over an order
 in progress.
 

@@ -28,9 +28,11 @@ const state = {
 
 const payerMode = () => document.querySelector('input[name="payer"]:checked')?.value || "demo";
 
-// Three.js view; falls back to a 2D profile if WebGL is unavailable.
+// Three.js view; falls back to an isometric 2D view if WebGL is unavailable
+// (or with ?view=2d in the URL).
 let scene;
 try {
+  if (new URLSearchParams(location.search).get("view") === "2d") throw new Error("2D view requested");
   const { PrintScene } = await import("./scene.js");
   scene = new PrintScene($("scene"));
 } catch (e) {
