@@ -32,6 +32,9 @@ type Info struct {
 	Printer   string `json:"printer"`
 	// GCodeOnly: the printer is real and prints uploaded G-code only.
 	GCodeOnly bool `json:"gcode_only"`
+	// Operator: orders wait for the printer operator (printer agent); the
+	// agent's live status is at GET /agent.
+	Operator bool `json:"operator,omitempty"`
 	// MaxGCodeBytes is the upload limit for POST /jobs/gcode.
 	MaxGCodeBytes int    `json:"max_gcode_bytes"`
 	WasmHash      string `json:"wasm_hash,omitempty"`
@@ -134,6 +137,8 @@ type JobView struct {
 	Recipient           string `json:"recipient,omitempty"`
 	RefundWaitingPeriod uint32 `json:"refund_waiting_period,omitempty"`
 
+	Operator      string `json:"operator,omitempty"`   // printer agent: pending, accepted or declined
+	PartReady     bool   `json:"part_ready,omitempty"` // printer agent: the part was taken off the printer
 	PaidLayers    int    `json:"paid_layers"`
 	PrintedLayers int    `json:"printed_layers"`
 	Paid          int64  `json:"paid"`    // signed so far (cumulative commitment)
@@ -173,6 +178,7 @@ func (s *Server) view(j *job.Job) JobView {
 		ID: j.ID, Model: j.Model, File: j.File, State: j.State, Reason: string(j.Reason),
 		LayerCount: j.LayerCount(), Layers: j.Layers, Deposit: j.Total(),
 		ChannelID: j.ChannelID, Funder: j.Funder, Recipient: j.Recipient, RefundWaitingPeriod: j.RefundWaitingPeriod,
+		Operator: string(j.Operator), PartReady: j.PartReady,
 		PaidLayers: j.PaidLayers, PrintedLayers: j.PrintedLayers, Paid: j.LastAmount, Charged: j.Charged(), Remaining: j.Refund(), NextAmount: j.NextAmount(),
 		OpenTx: j.OpenTx, CloseTx: j.CloseTx, CloseAttempts: j.CloseAttempts, CloseStartLedger: j.CloseStartSeen, LastError: j.LastError,
 		CreatedAt: j.CreatedAt, UpdatedAt: j.UpdatedAt,

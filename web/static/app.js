@@ -125,7 +125,9 @@ function render() {
   const needsFile = !j && $("model").value === "gcode" && !state.models.gcode;
   $("startBtn").disabled = busy || !info || !!(j && j.state !== "closed") || state.watchOnly || (walletMode && !state.wallet) || needsFile;
   $("startBtn").hidden = !!j;
-  $("startBtn").textContent = walletMode && !state.wallet ? "Connect a wallet to start" : walletMode ? "Sign deposit in wallet and start" : "Deposit and start printing";
+  $("startBtn").textContent = walletMode && !state.wallet ? "Connect a wallet to start"
+    : info?.operator ? "Send to the printer operator"
+    : walletMode ? "Sign deposit in wallet and start" : "Deposit and start printing";
   $("newBtn").hidden = !(j && j.state === "closed") || state.watchOnly;
   $("stopBtn").hidden = !j || !STOPPABLE.includes(j.state);
   $("defectBtn").hidden = !j || j.state !== "printing" || state.watchOnly || !!state.defectLayer;
@@ -223,8 +225,8 @@ function render() {
   });
 }
 
-const STATE_LABELS = { idle: "ready", awaiting_signature: "waiting for wallet", ready: "starting", printing: "printing", paused: "paused", closing: "settling", closed: "done" };
-const REASON_LABELS = { completed: "completed", client_stop: "stopped by you", payment_timeout: "stopped: no payment", payer_close_start: "closed by operator" };
+const STATE_LABELS = { new: "waiting for operator", idle: "ready", awaiting_signature: "waiting for wallet", ready: "starting", printing: "printing", paused: "paused", closing: "settling", closed: "done" };
+const REASON_LABELS = { completed: "completed", client_stop: "stopped by you", payment_timeout: "stopped: no payment", payer_close_start: "closed by operator", operator_declined: "declined by operator" };
 
 function setBadge(s, reason) {
   const b = $("stateBadge");
@@ -235,12 +237,19 @@ function setBadge(s, reason) {
 /** One plain sentence under the progress bar. */
 function statusLine(j) {
   switch (j.state) {
+    case "new":
+      if (j.operator === "pending") return '<span class="spinner"></span>Waiting for the printer operator to accept your order. Nothing is deposited yet.';
+      if (j.operator === "accepted") return '<span class="spinner"></span>Accepted by the operator. Depositing...';
+      return "";
     case "awaiting_signature": return "Approve the deposit in your wallet to start.";
     case "ready": return '<span class="spinner"></span>Starting the printer...';
     case "printing": return `Layer ${state.printingIndex || j.printed_layers + 1} of ${j.layer_count} is printing.`;
     case "paused": return "Waiting for your payment. The printer stops if none comes.";
     case "closing": return '<span class="spinner"></span>Settling on Stellar testnet...';
-    case "closed": return j.close_tx ? `Done. Settled on-chain: you got <b>${xlm(j.remaining)}</b> back.` : "Done. Nothing was paid, so nothing had to be settled.";
+    case "closed":
+      if (j.reason === "operator_declined") return "The printer operator declined this order. Nothing was deposited.";
+      return (j.close_tx ? `Done. Settled on-chain: you got <b>${xlm(j.remaining)}</b> back.` : "Done. Nothing was paid, so nothing had to be settled.")
+        + (j.part_ready ? " The operator has taken your part off the printer." : "");
     default: return "";
   }
 }
@@ -255,6 +264,9 @@ function describe(e) {
   switch (e.type) {
     case "job_created": return [`Order: ${d.file || d.model}, ${d.layers} layers, ${xlm(d.total)}`, "", true];
     case "printer_stopped": return ["Printer stopped: nozzle lifted, heaters off"];
+    case "operator_accepted": return ["The printer operator accepted your order", "good"];
+    case "operator_declined": return ["The printer operator declined your order", "bad"];
+    case "part_ready": return [`The operator took the part off the printer (${d.printed_layers} of ${d.of} layers)`, "good"];
     case "awaiting_signature": return ["Waiting for the deposit signature in your wallet"];
     case "channel_opening": return [`Depositing ${xlm(d.deposit)}...`];
     case "channel_opened": return [`Deposit of ${xlm(d.deposit)} locked in the channel`, "good"];
@@ -313,7 +325,7 @@ function subscribe(jobId) {
   es.onopen = () => { $("live").hidden = false; $("live").textContent = "live"; $("live").className = "live on"; };
   es.onerror = () => { $("live").hidden = false; $("live").textContent = "reconnecting..."; $("live").className = "live"; };
   es.onmessage = () => {};
-  const types = ["job_created", "awaiting_signature", "channel_opening", "channel_opened", "open_failed", "payment_accepted", "payment_rejected", "layer_started",
+  const types = ["job_created", "operator_accepted", "operator_declined", "part_ready", "awaiting_signature", "channel_opening", "channel_opened", "open_failed", "payment_accepted", "payment_rejected", "layer_started",
     "layer_printed", "layer_aborted", "paused", "resumed", "recovered", "close_start_detected", "stopping", "close_failed", "closed"];
   for (const t of types) {
     es.addEventListener(t, (m) => {
@@ -321,7 +333,9 @@ function subscribe(jobId) {
       logEvent(e);
       if (t === "layer_started") state.printingIndex = e.data.layer;
       if (t === "layer_printed" || t === "layer_aborted") state.printingIndex = 0;
-      if (t === "closed") { es.close(); $("live").textContent = "finished"; $("live").className = "live"; }
+      // With a printer operator, keep listening until they take the part off.
+      const last = t === "part_ready" || (t === "closed" && !state.info?.operator) || (t === "closed" && e.data.reason === "operator_declined");
+      if (last) { es.close(); $("live").textContent = "finished"; $("live").className = "live"; }
       scheduleRefresh();
     });
   }
@@ -378,6 +392,7 @@ async function start() {
     subscribe(job.id);
     state.key = await createKey(job.id);
     render();
+    if (job.operator === "pending") await waitForOperator(job.id);
     if (state.jobPayer) {
       await openFromWallet();
     } else {
@@ -393,6 +408,32 @@ async function start() {
     state.busy = false;
     await refresh();
   }
+}
+
+/** Waits until the printer operator accepts (or declines) the order. */
+async function waitForOperator(id) {
+  banner('<span class="spinner"></span>Order sent. Waiting for the printer operator to accept it; nothing is deposited until then.', "info");
+  for (;;) {
+    const j = await api("GET", `/jobs/${id}`);
+    state.job = j;
+    render();
+    if (j.operator === "accepted") { banner(null); return; }
+    if (j.operator !== "pending" || j.state !== "new") throw new Error("the printer operator declined this order. Nothing was deposited.");
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+}
+
+/** Shows whether the operator's printer is connected (printer agent). */
+async function watchAgent() {
+  const tag = $("agentTag");
+  try {
+    const a = await api("GET", "/agent");
+    tag.textContent = a.online ? `${a.status.printer || "printer"} · online` : "printer offline";
+    tag.classList.toggle("off", !a.online);
+    tag.title = a.online ? `Real printer run by its operator: ${a.status.state}${a.status.detail ? ", " + a.status.detail : ""}` : "The operator's printer agent is not connected right now";
+  } catch { tag.textContent = "printer status unknown"; tag.classList.add("off"); }
+  tag.hidden = false;
+  setTimeout(watchAgent, 5000);
 }
 
 /**
@@ -723,6 +764,7 @@ async function init() {
     const m = await api("GET", "/models");
     for (const q of m.models) state.models[q.model] = q;
     if (h.info.gcode_only) $("model").value = "gcode";
+    if (h.info.operator) watchAgent();
     buildModelCards();
   } catch (e) {
     banner(`Server not available: ${escapeHtml(e.message)}`);

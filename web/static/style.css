@@ -223,3 +223,5 @@ button.danger.attn { animation: attn 1.1s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { button.danger.attn { animation: none; box-shadow: 0 0 0 3px rgba(248,113,113,.45); } }
 .overlay .note .short { display: none; }
 @media (max-width: 600px) { .overlay .note { max-width: 180px; } .overlay .note .long { display: none; } .overlay .note .short { display: inline; } }
+.tag.agent { color: #bbf7d0; background: #14532d99; border-color: #166534; }
+.tag.agent.off { color: #fecaca; background: #7f1d1d99; border-color: #991b1b; }

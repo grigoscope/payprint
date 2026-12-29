@@ -200,6 +200,31 @@ func (s *Store) ActiveJobs(ctx context.Context) ([]*job.Job, error) {
 	return out, rows.Err()
 }
 
+// JobsUpdatedSince returns the jobs not closed, and the closed ones updated
+// at or after since, by id.
+func (s *Store) JobsUpdatedSince(ctx context.Context, since time.Time) ([]*job.Job, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT data FROM jobs ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*job.Job
+	for rows.Next() {
+		var data string
+		if err := rows.Scan(&data); err != nil {
+			return nil, err
+		}
+		var j job.Job
+		if err := json.Unmarshal([]byte(data), &j); err != nil {
+			return nil, err
+		}
+		if j.State != job.StateClosed || !j.UpdatedAt.Before(since) {
+			out = append(out, &j)
+		}
+	}
+	return out, rows.Err()
+}
+
 // DeleteNewJobs deletes jobs still new (priced, no channel, no money) whose
 // last update is before cutoff, with their events, files and idempotency
 // keys. It returns how many were deleted.
