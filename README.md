@@ -45,6 +45,12 @@ Where each judging question is answered:
 
 ## Who it is for and why
 
+The idea comes from Death Stranding, where a chiral network links scattered
+outposts and a chiral printer at any of them fabricates what you need, paid for
+with the resources you bring. PayPrint is that for real: Stellar is the open
+network, a 3D printer is the fabricator, and a payment channel pays for each
+printed layer and nothing more.
+
 Remote and on-demand printing (print farms, makerspaces, marketplaces that route
 jobs to independent printer owners) has a trust problem in both directions:
 
