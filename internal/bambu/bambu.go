@@ -71,7 +71,6 @@ type Printer struct {
 	layers   int
 	started  bool
 	printed  int
-	resumeAt time.Time
 }
 
 // Name describes the printer.

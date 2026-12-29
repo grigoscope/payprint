@@ -90,7 +90,7 @@ func TestAgentOrderWaitsForOperatorThenPrints(t *testing.T) {
 	if j.Operator != job.OperatorPending {
 		t.Fatalf("operator %q", j.Operator)
 	}
-	if _, err := e.svc.OpenChannel(ctx, j.ID, e.key()); !errors.Is(err, service.ErrConflict) || !errors.Is(err, service.ErrConflict) {
+	if _, err := e.svc.OpenChannel(ctx, j.ID, e.key()); !errors.Is(err, service.ErrConflict) {
 		t.Fatalf("deposit before the operator accepted: %v", err)
 	}
 	if _, err := e.svc.PartReady(ctx, j.ID); !errors.Is(err, service.ErrConflict) {
