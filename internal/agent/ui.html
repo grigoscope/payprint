@@ -139,18 +139,23 @@ function fill(c, hasCode) {
 function showBambu() { $("#bambu").hidden = $("#cfg").mode.value !== "bambu"; }
 $("#cfg").mode.addEventListener("change", showBambu);
 
-$("#cfg").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const f = e.target;
+function formBody() {
+  const f = $("#cfg");
   const body = {};
   for (const k of ["server", "token", "mode", "host", "model", "serial", "access_code", "start_method", "project_url", "gcode_path"]) body[k] = f[k].value;
   body.ams_slot = Number(f.ams_slot.value);
+  return body;
+}
+$("#cfg").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const body = formBody();
   try { await post("/api/config", body); f.access_code.value = ""; msg("Saved. Connecting…", true); filled = false; refresh(); }
   catch (err) { msg(err.message, false); }
 });
 $("#testBtn").addEventListener("click", async () => {
-  msg("Testing… (up to 15 s)", true);
-  try { const r = await post("/api/test"); r.error ? msg(r.error, false) : msg(r.result, true); }
+  msg("Testing… (up to 20 s)", true);
+  try { const r = await post("/api/test", formBody()); r.error ? msg(r.error, false) : msg(r.result, true); }
   catch (err) { msg(err.message, false); }
 });
 function msg(t, ok) { const m = $("#cfgMsg"); m.textContent = t; m.className = "msg " + (ok ? "ok" : "bad"); }

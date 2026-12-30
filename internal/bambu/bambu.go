@@ -150,8 +150,17 @@ func (p *Printer) Check(ctx context.Context) (string, error) {
 	}
 	defer c.close(nil)
 	got := make(chan map[string]any, 1)
+	var (
+		mu      sync.Mutex
+		subCode = -1
+		msgs    int
+	)
+	c.onSubAck = func(code byte) { mu.Lock(); subCode = int(code); mu.Unlock() }
 	go func() {
 		_ = c.loop(func(_ string, payload []byte) {
+			mu.Lock()
+			msgs++
+			mu.Unlock()
 			var m struct {
 				Print map[string]any `json:"print"`
 			}
@@ -176,7 +185,17 @@ func (p *Printer) Check(ctx context.Context) (string, error) {
 		}
 		return fmt.Sprintf("connected: state %v, nozzle %v°C, bed %v°C; file upload works", m["gcode_state"], m["nozzle_temper"], m["bed_temper"]), nil
 	case <-cctx.Done():
-		return "", errors.New("connected, but the printer sent no status: check the serial number")
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case subCode == 0x80:
+			return "", errors.New("connected, but the printer refused the status topic: the serial number does not match this printer")
+		case msgs > 0:
+			return "", fmt.Errorf("connected, the printer sent %d messages but none with a print status (unexpected firmware format)", msgs)
+		case subCode == -1:
+			return "", errors.New("connected, but the printer did not answer the subscription: check that LAN-only and Developer Mode are on")
+		}
+		return "", errors.New("connected, but the printer sent no status: check the serial number, and that LAN-only and Developer Mode are on")
 	}
 }
 
@@ -520,19 +539,29 @@ func WithPauses(g []byte, ends []int64, lift float64) ([]byte, error) {
 		return nil, errors.New("layer ends do not match the file")
 	}
 	pause := PauseGCode(lift)
+	// G90 at the end of the pause also makes extrusion absolute, as in
+	// Marlin; a file that extrudes in relative mode (M83, as Bambu Studio
+	// writes) gets M83 back, or its next moves would extrude wrongly.
+	relPause := strings.Replace(pause, "; PAYPRINT: resumed", "M83\n; PAYPRINT: resumed", 1)
+	relE := false
 	var out bytes.Buffer
-	out.Grow(len(g) + len(ends)*len(pause))
+	out.Grow(len(g) + len(ends)*len(relPause))
 	prev := int64(0)
 	for i, e := range ends {
 		if e < prev || e > int64(len(g)) || (e > 0 && e < int64(len(g)) && g[e-1] != '\n') {
 			return nil, fmt.Errorf("layer %d ends at %d, not at a line start", i+1, e)
 		}
 		out.Write(g[prev:e])
+		relE = extrusionMode(g[prev:e], relE)
 		if i < len(ends)-1 {
 			if e > 0 && g[e-1] != '\n' {
 				out.WriteByte('\n')
 			}
-			out.WriteString(pause)
+			if relE {
+				out.WriteString(relPause)
+			} else {
+				out.WriteString(pause)
+			}
 		}
 		prev = e
 	}
@@ -584,4 +613,32 @@ func Make3MF(g []byte) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// extrusionMode returns whether extrusion is relative after the lines in b,
+// given the mode before them: M83 and G91 make it relative, M82 and G90
+// absolute.
+func extrusionMode(b []byte, rel bool) bool {
+	for len(b) > 0 {
+		line := b
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
+			line, b = b[:i], b[i+1:]
+		} else {
+			b = nil
+		}
+		if i := bytes.IndexByte(line, ';'); i >= 0 {
+			line = line[:i]
+		}
+		f := bytes.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		switch strings.ToUpper(string(f[0])) {
+		case "M83", "G91":
+			rel = true
+		case "M82", "G90":
+			rel = false
+		}
+	}
+	return rel
 }

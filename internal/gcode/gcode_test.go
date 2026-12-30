@@ -177,3 +177,16 @@ func TestDialect(t *testing.T) {
 		t.Fatalf("%+v", r.Steps)
 	}
 }
+
+// Bambu Studio's start sequence purges above the bed; layers start after it.
+func TestBambuStartSequenceIsNotALayer(t *testing.T) {
+	g := "G28\nM83\nG1 Z5.8\nG1 X10 E5\nG1 X20 E5\n; MACHINE_START_GCODE_END\n" +
+		"G1 Z0.2\nG1 X30 E1\nG1 X40 E1\nG1 Z0.4\nG1 X30 E1\nG1 Z0.6\nG1 X40 E1\n"
+	r, err := gcode.Parse([]byte(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.PhysicalLayers != 3 || r.Steps[0].Start != 0 {
+		t.Fatalf("%d layers, want 3: %+v", r.PhysicalLayers, r.Steps)
+	}
+}

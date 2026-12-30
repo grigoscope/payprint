@@ -208,7 +208,25 @@ func (a *App) saveConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mu.Lock()
-	old := a.cfg
+	in = normalize(in, a.cfg)
+	if in.Server != "" && !strings.HasPrefix(in.Server, "https://") && !strings.HasPrefix(in.Server, "http://") {
+		a.mu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "the server address must start with https://"})
+		return
+	}
+	a.cfg = in
+	a.mu.Unlock()
+	if err := saveConfig(a.ConfigFile, in); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	a.Logf("settings saved")
+	a.restart()
+	a.writeState(w)
+}
+
+// normalize cleans up settings from the page; empty secrets keep the old ones.
+func normalize(in, old Config) Config {
 	in.Server = strings.TrimRight(strings.TrimSpace(in.Server), "/")
 	in.Token = strings.TrimSpace(in.Token)
 	if in.Token == "" || strings.HasPrefix(in.Token, "••••") {
@@ -227,26 +245,18 @@ func (a *App) saveConfig(w http.ResponseWriter, r *http.Request) {
 	if in.AMSSlot < 0 || in.AMSSlot > 16 {
 		in.AMSSlot = 0
 	}
-	if in.Server != "" && !strings.HasPrefix(in.Server, "https://") && !strings.HasPrefix(in.Server, "http://") {
-		a.mu.Unlock()
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "the server address must start with https://"})
-		return
-	}
-	a.cfg = in
-	a.mu.Unlock()
-	if err := saveConfig(a.ConfigFile, in); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	a.Logf("settings saved")
-	a.restart()
-	a.writeState(w)
+	return in
 }
 
 func (a *App) test(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	c := a.cfg
 	a.mu.Unlock()
+	// Test what is in the form now, saved or not.
+	var in Config
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&in); err == nil {
+		c = normalize(in, c)
+	}
 	if c.Mode != "bambu" {
 		writeJSON(w, http.StatusOK, map[string]string{"result": "simulated printer: nothing to test"})
 		return
@@ -254,11 +264,11 @@ func (a *App) test(w http.ResponseWriter, r *http.Request) {
 	_, p := a.driver(c)
 	msg, err := p.Check(r.Context())
 	if err != nil {
-		a.Logf("printer test failed: %v", err)
+		a.Logf("printer test failed (IP %s, serial %s): %v", c.Host, c.Serial, err)
 		writeJSON(w, http.StatusOK, map[string]string{"error": err.Error()})
 		return
 	}
-	a.Logf("printer test: %s", msg)
+	a.Logf("printer test (serial %s): %s", c.Serial, msg)
 	writeJSON(w, http.StatusOK, map[string]string{"result": msg})
 }
 

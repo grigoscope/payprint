@@ -24,6 +24,9 @@ type mqttConn struct {
 	done chan struct{}
 	err  error
 	once sync.Once
+	// onSubAck, if set before loop, gets each SUBACK's return code
+	// (0 granted, 0x80 refused).
+	onSubAck func(code byte)
 }
 
 const keepAlive = 30 * time.Second
@@ -169,6 +172,9 @@ func (m *mqttConn) loop(onMsg func(topic string, payload []byte)) error {
 		if err != nil {
 			m.close(err)
 			return m.err
+		}
+		if typ>>4 == 9 && len(body) >= 3 && m.onSubAck != nil {
+			m.onSubAck(body[2])
 		}
 		if typ>>4 != 3 || len(body) < 2 {
 			continue // SUBACK, PINGRESP

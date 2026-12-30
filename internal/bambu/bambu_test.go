@@ -137,3 +137,21 @@ func TestWrongAccessCodeIsExplained(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 }
+
+// Bambu Studio extrudes in relative mode; the pause's G90 would switch
+// extrusion to absolute, so M83 must follow it, and only in such files.
+func TestPauseRestoresRelativeExtrusion(t *testing.T) {
+	g := []byte("G90\nM83\nG1 Z0.2\nG1 X1 E.1\nG1 Z0.4\nG1 X2 E.1\nG1 Z0.6\nG1 X3 E.1\n")
+	ends := []int64{int64(strings.Index(string(g), "G1 Z0.4")), int64(strings.Index(string(g), "G1 Z0.6")), int64(len(g))}
+	out, err := WithPauses(g, ends, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(out), "M400 U1\nG91\nG1 Z-1.00 F600\nG90\nM83\n"); n != 2 {
+		t.Fatalf("%d pauses restore M83:\n%s", n, out)
+	}
+	abs, _ := WithPauses([]byte("M82\nG1 X1 E1\nG1 Z0.4\nG1 X2 E2\n"), []int64{11, 34}, 0)
+	if strings.Contains(string(abs), "M83") {
+		t.Fatalf("M83 added to an absolute file:\n%s", abs)
+	}
+}
