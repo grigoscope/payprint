@@ -536,6 +536,9 @@ Lab H2S on a home network and ran `payprint-agent.exe` on a Windows PC. The cust
 used a browser on another computer. Both used the separate printer server
 (https://payprint-printer-production.up.railway.app).
 
+**Video of the test:** https://youtu.be/VcXzbZHSons (3:45, muted, participants
+blurred, waiting sped up).
+
 What worked:
 
 * The whole paid flow across two real computers. The customer uploaded G-code and the
