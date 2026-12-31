@@ -183,6 +183,34 @@ not homed, shut down) does not lose the layer: it is retried every 5 s, and the
 customer can stop at any time. The adapter is tested on unchanged Klipper and
 Moonraker with a simulated MCU (`make klipper`, below), not yet on a physical printer.
 
+**A printer run by its operator: the printer agent (Bambu Lab).** Many printers are
+not reachable from the internet, and someone has to load filament and take the part
+off. With `PAYPRINT_PRINTER=agent` and `PAYPRINT_AGENT_TOKEN=<random, 24+ chars>` the
+server waits for a **printer agent**: `payprint-agent` (one file, a Windows `.exe`
+from `make agent-windows`) that the operator runs on a computer next to the printer.
+It connects *out* to the server with the token (no open port, no router setup) and
+opens the operator page in the browser on `127.0.0.1:8765`:
+
+1. A customer uploads G-code. The order appears in the agent's queue, and the
+   customer's page says it waits for the operator. **No deposit is possible until the
+   operator presses Accept**; Decline closes the order with nothing locked.
+2. After Accept, the customer's page deposits and signs layer by layer as usual. For
+   each paid layer the server sends the agent a command and counts the layer printed
+   only when the agent reports it physically done.
+3. The operator presses **Part removed, printer free**; the customer sees it.
+
+The agent drives a **Bambu Lab printer on the same network** (LAN-only mode with
+Developer Mode on; IP, serial number and access code are entered on the operator page
+and stay on that computer). It talks to the printer's own MQTT broker (TLS, port 8883)
+for status and commands and uploads over its FTPS (port 990). Before upload it puts a
+pause after every layer but the last: lift the nozzle 1 mm, `M400 U1`, go back down.
+The printer stops at the end of each layer, and the agent resumes it only when the
+server says the next layer is paid; Stop, a payment timeout or `close_start` cancel the
+print. So the whole file is on the printer, but no layer starts before it is paid. The
+agent also has a simulated printer, to try the whole flow with no hardware. A second
+Railway service runs this mode: <https://payprint-printer-production.up.railway.app>
+(it shows whether the operator's printer is online; orders need the operator).
+
 **Environment variables:** none are required, and no secrets are needed. Optional
 settings (layer time, pause/stop timeouts, port, the operator's testnet seed) are listed
 with their defaults in [`.env.example`](.env.example). Copy it to `.env` to change them;
@@ -369,7 +397,10 @@ internal/api        HTTP handlers, SSE with Last-Event-ID replay      → openap
 internal/chain      Soroban client on go-stellar-sdk: deploy, invoke, simulate, events, commitments
 internal/testnet    service.Channels on testnet + close_start watcher
 internal/gcode      G-code slicer: layer byte ranges, filament, machine time, toolpath preview
-internal/printer    Printer interface: Simulator, and Moonraker (Klipper) for a real printer
+internal/printer    Printer interface: Simulator, Moonraker (Klipper), and Agent (a printer behind payprint-agent)
+cmd/payprint-agent  printer agent for the operator's computer (Windows .exe via make agent-windows)
+internal/agent      agent: server connection, command handling, operator page, simulated printer
+internal/bambu      Bambu Lab LAN driver: minimal MQTT 3.1.1 over TLS, implicit FTPS, layer pauses, 3MF
 internal/app        wiring shared by server, demo and integration test
 web/static          index.html, app.js, commitment.js, keystore.js, wallet.js (Varial), scene.js (Three.js), flatscene.js (isometric 2D fallback)
 contracts           channel.wasm (pinned upstream build), SOURCE.md
@@ -394,6 +425,10 @@ API (full spec in [`openapi.yaml`](openapi.yaml)):
 | GET | `/jobs/{id}` | state |
 | GET | `/jobs/{id}/events` | SSE: progress and payments |
 | POST | `/demo/jobs/{id}/payer-close-start` | demo only: the server, as payer, calls `close_start` |
+| GET | `/agent` | printer agent mode: is the operator's printer online, and its state |
+| POST | `/agent/poll` | agent only (`Authorization: Bearer <token>`): acks, results and status in; commands and the operator queue out (long poll) |
+| GET | `/agent/jobs/{id}`, `/agent/jobs/{id}/gcode` | agent only: a job's layer byte ranges and its G-code file |
+| POST | `/agent/jobs/{id}/accept`, `/decline`, `/part-ready` | agent only: the operator's decisions |
 
 The UI is a static page (vanilla JS, three.js r188 and the Varial wallet SDK vendored). The commitment
 private key is a non-extractable WebCrypto Ed25519 key kept in IndexedDB, so it
@@ -424,6 +459,15 @@ the client, which a test on the live demo showed. Orders that are priced but nev
 started hold no channel and no money; `PAYPRINT_NEW_JOB_TTL` (default `24h`, `0` keeps
 them) deletes them that long after their last change, at startup and every 10 minutes.
 
+**Printer agent mode.** `PAYPRINT_PRINTER=agent` needs `PAYPRINT_AGENT_TOKEN` (at least
+24 characters, for example `openssl rand -hex 20`); give the same token to the
+operator for their agent. It is a secret: it is compared in constant time and never
+logged. Only uploaded G-code can be ordered, one job prints at a time, and every order
+waits for the operator. The agent keeps its settings (server, token, printer IP,
+serial, access code) in the user's config folder (`%AppData%\PayPrintAgent` on
+Windows); the operator page listens on `127.0.0.1` only, checks the Host header and
+needs a per-run token for every change, so another web page cannot drive it.
+
 ## Tests and what was verified
 
 | Layer | How | Network |
@@ -435,6 +479,8 @@ them) deletes them that long after their last change, at startup and every 10 mi
 | G-code: layer ranges cover the file exactly, Z hops, relative and absolute extrusion, grouping, limits | `internal/gcode` | no |
 | Real printer: each paid layer sent byte for byte then `M400`, nothing unpaid sent, stop mid-layer runs the stop sequence, printer errors retried, one job at a time | `internal/printer`, `internal/service` with a fake Moonraker | no |
 | On Klipper itself: after each paid layer the toolhead and extruder are exactly where the paid bytes end, an unpaid layer does not move the printer, Stop lifts the nozzle 5 mm and turns heaters, fan and motors off (read back from Klipper) | `make klipper`: unchanged Klipper and Moonraker, MCU emulated in simulavr ([`integration/klipper`](integration/klipper)) | no |
+| Printer agent: no deposit before the operator accepts, decline closes the order, layers wait while the agent is offline, commands resent and not printed twice, stop reaches the printer, part ready | `internal/service`, `internal/agent` (agent against the real HTTP API) | no |
+| Bambu Lab driver: a pause after every layer but the last, start, resume per paid layer, stop, wrong access code | `internal/bambu` against a fake printer (TLS MQTT broker, FTPS with TLS session reuse) | no |
 | One transaction in flight per account (no shared sequence numbers when jobs settle together) | `internal/chain` with a fake RPC that enforces the sequence rule | no |
 | Wallet open: build, sign, hash check, submit; recovery if the send times out | `internal/service`, `internal/api` | no |
 | Full cycle, wallet payer (open and close_start from the payer's own key), unfunded payer and foreign signature refused, payer close_start, three jobs stopped at once settle on the first attempt, restart mid-job, interrupted deploy | `make integration` | testnet |
@@ -498,6 +544,17 @@ Stated plainly, so nothing here is mistaken for production-ready:
 * **The defect is simulated.** There is no camera or failure detection: **Simulate a
   defect** only draws a failed layer in the browser. Stopping is always the
   customer's decision.
+* **The Bambu Lab driver is tested against a fake printer, not yet on a real one.**
+  The fake speaks the same LAN protocols (MQTT over TLS, implicit FTPS that refuses a
+  data connection without TLS session reuse, like the printer) and prints up to each
+  `M400 U1`. The real printer must be in LAN-only mode with Developer Mode on. The
+  start command (`project_file` with a minimal `.gcode.3mf`, or `gcode_file`) and the
+  storage path can be switched on the operator page, because they differ between
+  models and firmware. Each layer end is a short pause with the nozzle lifted 1 mm,
+  which can leave a mark on the surface; with automatic signing the pause lasts a
+  few seconds. The customer's G-code must be sliced for that printer.
+* **The agent's operator decides.** Accept, decline and "part removed" are the
+  operator's word; nothing checks the bed. The agent is one operator for one printer.
 * **G-code, not STL.** Upload a file sliced for your printer; there is no slicing on
   the server. Arcs (`G2`/`G3`) are timed as straight moves, and the time estimate
   ignores acceleration and heating, which only shifts prices slightly.

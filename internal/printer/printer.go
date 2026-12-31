@@ -28,6 +28,12 @@ type GCodeOnly interface {
 	NeedsGCode() bool
 }
 
+// Operated is implemented by printers an operator runs: orders wait for the
+// operator to accept them before a deposit.
+type Operated interface {
+	NeedsOperator() bool
+}
+
 // Simulator pretends to print: each layer takes a fixed time.
 type Simulator struct {
 	LayerTime time.Duration

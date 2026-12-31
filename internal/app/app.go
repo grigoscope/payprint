@@ -38,9 +38,11 @@ type Config struct {
 	// NewJobTTL deletes jobs never opened (no channel, no money) this long
 	// after their last update; 0 keeps them.
 	NewJobTTL time.Duration
-	// Printer is "simulator" (default) or "moonraker" (a Klipper printer
-	// that prints uploaded G-code).
+	// Printer is "simulator" (default), "moonraker" (a Klipper printer
+	// that prints uploaded G-code) or "agent" (a printer behind the PayPrint
+	// printer agent, which connects with AgentToken).
 	Printer, MoonrakerURL, MoonrakerAPIKey, MoonrakerStopGCode string
+	AgentToken                                                 string
 }
 
 // Defaults returns the default configuration.
@@ -61,6 +63,7 @@ func FromEnv() (Config, error) {
 		"PAYPRINT_FRIENDBOT_URL": &c.FriendbotURL, "PAYPRINT_RECIPIENT_SECRET": &c.RecipientSecret,
 		"PAYPRINT_PRINTER": &c.Printer, "PAYPRINT_MOONRAKER_URL": &c.MoonrakerURL,
 		"PAYPRINT_MOONRAKER_API_KEY": &c.MoonrakerAPIKey, "PAYPRINT_MOONRAKER_STOP_GCODE": &c.MoonrakerStopGCode,
+		"PAYPRINT_AGENT_TOKEN": &c.AgentToken,
 	}
 	for k, dst := range str {
 		if v := os.Getenv(k); v != "" {
@@ -123,8 +126,12 @@ func (c Config) Validate() error {
 		if c.MoonrakerURL == "" {
 			return errors.New("PAYPRINT_PRINTER=moonraker needs PAYPRINT_MOONRAKER_URL")
 		}
+	case "agent":
+		if len(c.AgentToken) < 24 {
+			return errors.New("PAYPRINT_PRINTER=agent needs PAYPRINT_AGENT_TOKEN of at least 24 characters (e.g. openssl rand -hex 16)")
+		}
 	default:
-		return fmt.Errorf("PAYPRINT_PRINTER must be simulator or moonraker, not %q", c.Printer)
+		return fmt.Errorf("PAYPRINT_PRINTER must be simulator, moonraker or agent, not %q", c.Printer)
 	}
 	return nil
 }
@@ -181,6 +188,11 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 		cancel()
 		pr = m
 	}
+	var agent *printer.Agent
+	if cfg.Printer == "agent" {
+		agent = &printer.Agent{}
+		pr = agent
+	}
 	svc := service.New(st, backend, pr,
 		service.Config{PauseAfter: cfg.PauseAfter, StopAfter: cfg.StopAfter, CloseRetry: 2 * time.Second, MaxOpen: cfg.MaxOpenJobs, NewJobTTL: cfg.NewJobTTL}, log)
 	if err := svc.Start(ctx); err != nil {
@@ -188,7 +200,7 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 		return nil, err
 	}
 	h := api.New(svc, api.Info{
-		Network: "testnet", Recipient: backend.Recipient(), Printer: pr.Name(), GCodeOnly: cfg.Printer == "moonraker",
+		Network: "testnet", Recipient: backend.Recipient(), Printer: pr.Name(), GCodeOnly: cfg.Printer != "simulator" && cfg.Printer != "", Operator: agent != nil,
 		WasmHash: backend.WasmHash(), Explorer: "https://stellar.expert/explorer/testnet",
 		TxJSON:      "https://horizon-testnet.stellar.org/transactions",
 		LayerTimeMS: cfg.LayerTime.Milliseconds(), PauseAfterMS: cfg.PauseAfter.Milliseconds(), StopAfterMS: cfg.StopAfter.Milliseconds(),
@@ -198,6 +210,10 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 		h.EnableDemo(demoPayer{st: st, svc: svc, b: backend})
 	}
 	h.EnableWallet(walletTools{st: st, svc: svc, b: backend}, backend.Passphrase())
+	if agent != nil {
+		h.EnableAgent(agent, cfg.AgentToken)
+		log.Info("printer agent endpoints enabled; waiting for the agent to connect")
+	}
 	wctx, stop := context.WithCancel(context.Background())
 	a := &App{Handler: h, Service: svc, Backend: backend, Store: st, Chain: c, stop: stop, done: make(chan struct{})}
 	go func() {

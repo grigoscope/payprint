@@ -34,6 +34,20 @@ const (
 	ReasonPaymentTimeout StopReason = "payment_timeout"
 	ReasonPayerClose     StopReason = "payer_close_start"
 	ReasonOpenFailed     StopReason = "open_failed"
+	ReasonDeclined       StopReason = "operator_declined"
+)
+
+// Operator is the printer operator's decision on an order, for printers an
+// operator runs (the printer agent). Orders on such printers wait for the
+// operator before a deposit can be made, so no money is locked for an order
+// nobody will print.
+type Operator string
+
+const (
+	OperatorNone     Operator = ""         // no operator step (simulator, Moonraker)
+	OperatorPending  Operator = "pending"  // waiting for the operator
+	OperatorAccepted Operator = "accepted" // the operator will print it
+	OperatorDeclined Operator = "declined" // the operator will not print it
 )
 
 // Job is one print order and its payment channel.
@@ -69,6 +83,11 @@ type Job struct {
 	Sigs [][]byte `json:"sigs,omitempty"`
 
 	PrintedLayers int `json:"printed_layers"`
+
+	// Operator step (printer agent only). PartReady: the operator took the
+	// printed part off the printer.
+	Operator  Operator `json:"operator,omitempty"`
+	PartReady bool     `json:"part_ready,omitempty"`
 
 	// Close. CloseAmount/CloseSig are the commitment chosen when the close
 	// starts (see Settlement); the operator is paid exactly CloseAmount.
@@ -147,6 +166,24 @@ func (j *Job) Settlement(reason StopReason) (int64, []byte) {
 	}
 	return j.Cumulative(n), j.Sigs[n-1]
 }
+
+// WaitsForOperator returns an error while the operator has not accepted the
+// order, so no deposit can be made yet.
+func (j *Job) WaitsForOperator() error {
+	switch j.Operator {
+	case OperatorPending:
+		return ErrAwaitingOperator
+	case OperatorDeclined:
+		return ErrDeclined
+	}
+	return nil
+}
+
+// Operator errors.
+var (
+	ErrAwaitingOperator = errors.New("the printer operator has not accepted this order yet")
+	ErrDeclined         = errors.New("the printer operator declined this order")
+)
 
 // Terminal reports whether the job is finished.
 func (j *Job) Terminal() bool { return j.State == StateClosed }

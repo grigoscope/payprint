@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"sort"
 	"sync"
 	"time"
 
@@ -300,17 +301,90 @@ func (s *Service) CreateGCodeJob(ctx context.Context, name string, data []byte, 
 		return nil, false, err
 	}
 	j := job.NewFromGCode(newID(), name, r, s.now())
+	if s.operated() {
+		j.Operator = job.OperatorPending
+	}
 	preview, err := json.Marshal(newPreview(r))
 	if err != nil {
 		return nil, false, err
 	}
-	e := ev("job_created", map[string]any{"model": job.ModelGCode, "file": name, "layers": j.LayerCount(), "physical_layers": r.PhysicalLayers, "total": j.Total()})
+	e := ev("job_created", map[string]any{"model": job.ModelGCode, "file": name, "layers": j.LayerCount(), "physical_layers": r.PhysicalLayers, "total": j.Total(), "operator": j.Operator})
 	e.At = s.now()
 	got, created, err := s.store.CreateJobWithFile(ctx, j, idemKey, e, data, preview)
 	if err == nil && !created && got.Model != job.ModelGCode {
 		return nil, false, fmt.Errorf("%w: Idempotency-Key was already used for a %s job", ErrConflict, got.Model)
 	}
 	return got, created, err
+}
+
+// operated reports whether orders wait for a printer operator.
+func (s *Service) operated() bool {
+	o, ok := s.printer.(printer.Operated)
+	return ok && o.NeedsOperator()
+}
+
+// OperatorQueue returns the orders the operator has to look at, oldest
+// first: waiting for a decision, accepted and not finished, and finished in
+// the last day with a printed part not yet taken off the printer.
+func (s *Service) OperatorQueue(ctx context.Context) ([]*job.Job, error) {
+	jobs, err := s.store.JobsUpdatedSince(ctx, s.now().Add(-24*time.Hour))
+	if err != nil {
+		return nil, err
+	}
+	var out []*job.Job
+	for _, j := range jobs {
+		switch {
+		case j.Operator == job.OperatorNone, j.Operator == job.OperatorDeclined:
+		case j.State == job.StateClosed && (j.PartReady || j.PrintedLayers == 0):
+		default:
+			out = append(out, j)
+		}
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].CreatedAt.Before(out[b].CreatedAt) })
+	return out, nil
+}
+
+// Decide records the operator's decision on a waiting order. Accepting lets
+// the customer deposit and print; declining closes the order (no channel
+// was opened, nothing was paid).
+func (s *Service) Decide(ctx context.Context, id string, accept bool) (*job.Job, error) {
+	return s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
+		switch {
+		case j.Operator == job.OperatorNone:
+			return nil, fmt.Errorf("%w: this order has no operator step", ErrConflict)
+		case accept && j.Operator == job.OperatorAccepted, !accept && j.Operator == job.OperatorDeclined:
+			return nil, nil // repeated decision
+		case j.Operator != job.OperatorPending || j.State != job.StateNew:
+			return nil, fmt.Errorf("%w: the order was already decided", ErrConflict)
+		}
+		if accept {
+			j.Operator = job.OperatorAccepted
+			return []store.Event{ev("operator_accepted", map[string]any{})}, nil
+		}
+		j.Operator = job.OperatorDeclined
+		j.State, j.Reason = job.StateClosed, job.ReasonDeclined
+		return []store.Event{ev("operator_declined", map[string]any{}),
+			ev("closed", map[string]any{"reason": j.Reason, "paid": int64(0), "refund": int64(0), "note": "the operator declined the order; no channel was opened"})}, nil
+	})
+}
+
+// PartReady records that the operator took the printed part off the
+// printer, so the customer knows it is ready and the printer is free.
+func (s *Service) PartReady(ctx context.Context, id string) (*job.Job, error) {
+	return s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
+		switch {
+		case j.Operator != job.OperatorAccepted:
+			return nil, fmt.Errorf("%w: the order was not accepted by the operator", ErrConflict)
+		case j.PartReady:
+			return nil, nil
+		case j.State != job.StateClosing && j.State != job.StateClosed:
+			return nil, fmt.Errorf("%w: the job is still printing", ErrConflict)
+		case j.PrintedLayers == 0:
+			return nil, fmt.Errorf("%w: no layer was printed", ErrConflict)
+		}
+		j.PartReady = true
+		return []store.Event{ev("part_ready", map[string]any{"printed_layers": j.PrintedLayers, "of": j.LayerCount()})}, nil
+	})
 }
 
 // capacity decides whether job id may open a channel now. A real printer
@@ -348,6 +422,11 @@ func (s *Service) capacity(ctx context.Context, id string) error {
 	return nil
 }
 
+// GCode returns the uploaded G-code file of a job.
+func (s *Service) GCode(ctx context.Context, id string) ([]byte, error) {
+	return s.store.GCode(ctx, id)
+}
+
 // Preview returns the toolpath preview (JSON) of a G-code job.
 func (s *Service) Preview(ctx context.Context, id string) ([]byte, error) {
 	return s.store.Preview(ctx, id)
@@ -373,6 +452,9 @@ func (s *Service) OpenChannel(ctx context.Context, id string, key [32]byte) (*jo
 	j, err := s.update(ctx, id, func(j *job.Job) ([]store.Event, error) {
 		switch {
 		case j.State == job.StateNew:
+			if err := j.WaitsForOperator(); err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrConflict, err)
+			}
 			if err := s.capacity(ctx, j.ID); err != nil {
 				return nil, err
 			}
@@ -453,6 +535,9 @@ func (s *Service) PrepareWalletOpen(ctx context.Context, id string, key [32]byte
 func checkWalletOpen(j *job.Job, key [32]byte) error {
 	switch j.State {
 	case job.StateNew:
+		if err := j.WaitsForOperator(); err != nil {
+			return fmt.Errorf("%w: %v", ErrConflict, err)
+		}
 		return nil
 	case job.StateSigning:
 		if hex.EncodeToString(j.CommitmentKey) != hex.EncodeToString(key[:]) {

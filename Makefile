@@ -1,7 +1,17 @@
-.PHONY: build test integration klipper demo riskcheck lint run docker clean demo-docker
+.PHONY: build agent agent-windows test integration klipper demo riskcheck lint run docker clean demo-docker
 
 build:
 	go build -o bin/payprint ./cmd/payprint
+
+# The printer agent, for this machine and as a Windows .exe. AGENT_SERVER is
+# the server a fresh install connects to (the operator can change it).
+AGENT_SERVER ?=
+AGENT_LDFLAGS = -s -w -X github.com/grigoscope/payprint/internal/agent.DefaultServer=$(AGENT_SERVER)
+agent:
+	go build -ldflags "$(AGENT_LDFLAGS)" -o bin/payprint-agent ./cmd/payprint-agent
+
+agent-windows:
+	GOOS=windows GOARCH=amd64 go build -ldflags "$(AGENT_LDFLAGS)" -o bin/payprint-agent.exe ./cmd/payprint-agent
 
 test:
 	go test -race ./...

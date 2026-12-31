@@ -51,7 +51,10 @@ type Result struct {
 
 // Errors.
 var (
-	ErrTooLarge      = errors.New("the G-code file is too large")
+	ErrTooLarge = errors.New("the G-code file is too large")
+	// startEndMarker ends the start G-code in Bambu Studio and OrcaSlicer files.
+	startEndMarker = "; MACHINE_START_GCODE_END"
+
 	ErrNoLayers      = errors.New("no extrusion moves found: is this a sliced G-code file?")
 	ErrInches        = errors.New("inch units (G20) are not supported")
 	ErrBinary        = errors.New("binary G-code is not supported; export plain text G-code")
@@ -90,6 +93,13 @@ func Parse(data []byte) (*Result, error) {
 		lastExtr bool    // previous move extruded, so a polyline continues
 		res      = &Result{MinX: math.Inf(1), MinY: math.Inf(1), MaxX: math.Inf(-1), MaxY: math.Inf(-1)}
 	)
+	// Bambu Studio and OrcaSlicer mark where their start sequence ends.
+	// It extrudes (a purge line, often well above the bed), so before the
+	// marker nothing starts a layer: it all belongs to layer 1.
+	var prelude int64 = -1
+	if i := bytes.Index(data, []byte(startEndMarker)); i >= 0 {
+		prelude = int64(i)
+	}
 	var off int64
 	for len(data) > 0 {
 		lineStart := off
@@ -194,7 +204,7 @@ func Parse(data []byte) (*Result, error) {
 			} else if de := math.Abs(ne - st.e); de > 0 {
 				secs = de / (st.feed / 60) // retract / unretract
 			}
-			extrudes := ne-st.e > 1e-6 && dxy > 1e-6
+			extrudes := ne-st.e > 1e-6 && dxy > 1e-6 && lineStart > prelude
 			if extrudes && (cur == nil || nz > cur.z+minLayerRise) {
 				start := st.zLine
 				if cur == nil {
