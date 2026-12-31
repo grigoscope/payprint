@@ -529,6 +529,47 @@ on testnet by the stub run and the integration tests).
 
 ![Full page after Stop during layer 5 of 20: 4 layers printed (gold, the last one marked red), 5 signed; the aborted layer is not charged, so the operator gets 0.72 XLM and 2.88 XLM is refunded; unpaid layers are a wireframe](docs/img/ui-3d-stopped.png)
 
+## Field test with a real printer owner
+
+On 30 December 2026 we ran PayPrint with a real printer owner. The owner had a Bambu
+Lab H2S on a home network and ran `payprint-agent.exe` on a Windows PC. The customer
+used a browser on another computer. Both used the separate printer server
+(https://payprint-printer-production.up.railway.app).
+
+**Video of the test:** https://youtu.be/VcXzbZHSons (3:45, muted, participants
+blurred, waiting sped up).
+
+What worked:
+
+* The whole paid flow across two real computers. The customer uploaded G-code and the
+  order appeared at the owner. Nothing was locked until the owner pressed Accept.
+  Then came the deposit, a signed payment per layer and one settlement transaction on
+  testnet. All 30 of 30 layers were paid, printed on the agent's simulated printer.
+* The agent connected to the real H2S over the LAN. It read the printer's status
+  and uploaded a file to it.
+
+What did not:
+
+* Starting the print. Bambu firmware rejects print commands from third-party
+  software unless the printer is in LAN-only mode with Developer Mode on ("MQTT
+  command verification failed"). We did not get the print to start in the time we had.
+* The test also found two bugs in how Bambu Studio files were handled, and both are
+  fixed. The start sequence was counted as layer 1, and relative extrusion was not
+  restored after a pause.
+
+What we learned: G-code is the wrong thing to send. The customer has to slice for a
+printer they do not own. Colours, material, AMS slots and print settings are the
+owner's decisions, and the owner knows the machine. We found this too late in the
+hackathon to rebuild, so PayPrint is submitted as it is.
+
+### Next version
+
+1. The customer sends an STL with print wishes: colours, material, infill, quantity
+   and deadline.
+2. A chat opens between the customer and the printer owner for questions.
+3. The owner slices and sends a quote with a per-layer price.
+4. Then printing is paid per layer through a Stellar payment channel, as now.
+
 ## Limitations and what is mocked
 
 Stated plainly, so nothing here is mistaken for production-ready:
@@ -544,8 +585,10 @@ Stated plainly, so nothing here is mistaken for production-ready:
 * **The defect is simulated.** There is no camera or failure detection: **Simulate a
   defect** only draws a failed layer in the browser. Stopping is always the
   customer's decision.
-* **The Bambu Lab driver is tested against a fake printer, not yet on a real one.**
-  The fake speaks the same LAN protocols (MQTT over TLS, implicit FTPS that refuses a
+* **The Bambu Lab driver has not printed on a real printer yet.** On a real H2S it
+  connected, read the status and uploaded a file, but the print did not start (see
+  [Field test with a real printer owner](#field-test-with-a-real-printer-owner)).
+  Layer pauses are tested against a fake printer. The fake speaks the same LAN protocols (MQTT over TLS, implicit FTPS that refuses a
   data connection without TLS session reuse, like the printer) and prints up to each
   `M400 U1`. The real printer must be in LAN-only mode with Developer Mode on. The
   start command (`project_file` with a minimal `.gcode.3mf`, or `gcode_file`) and the
