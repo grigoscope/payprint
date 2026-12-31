@@ -207,9 +207,10 @@ pause after every layer but the last: lift the nozzle 1 mm, `M400 U1`, go back d
 The printer stops at the end of each layer, and the agent resumes it only when the
 server says the next layer is paid; Stop, a payment timeout or `close_start` cancel the
 print. So the whole file is on the printer, but no layer starts before it is paid. The
-agent also has a simulated printer, to try the whole flow with no hardware. A second
-Railway service runs this mode: <https://payprint-printer-production.up.railway.app>
-(it shows whether the operator's printer is online; orders need the operator).
+agent also has a simulated printer, to try the whole flow with no hardware. For the
+field test a second Railway service ran this mode. It was switched off after the test,
+because orders there wait for an operator. To try it, start the server with the two
+variables above and run `make agent` on the same or another computer.
 
 **Environment variables:** none are required, and no secrets are needed. Optional
 settings (layer time, pause/stop timeouts, port, the operator's testnet seed) are listed
@@ -533,8 +534,8 @@ on testnet by the stub run and the integration tests).
 
 On 30 December 2026 we ran PayPrint with a real printer owner. The owner had a Bambu
 Lab H2S on a home network and ran `payprint-agent.exe` on a Windows PC. The customer
-used a browser on another computer. Both used the separate printer server
-(https://payprint-printer-production.up.railway.app).
+used a browser on another computer. Both used a separate PayPrint server in agent
+mode, switched off after the test.
 
 **Video of the test:** https://youtu.be/VcXzbZHSons (3:45, muted, participants
 blurred, waiting sped up).
